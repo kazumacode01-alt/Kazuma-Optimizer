@@ -1,0 +1,15 @@
+# Скачанные программы
+MyProgramsEXE/
+
+# Артефакты Device Tweaker (содержат ID оборудования)
+Scripts/logs/
+Scripts/device_settings_backup.json
+
+# Личные файлы Steam никогда не коммитить
+*.vdf
+*.acf
+
+# Временное
+*.tmp
+*.bak
+Thumbs.db
