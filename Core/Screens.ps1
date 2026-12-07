@@ -122,7 +122,7 @@ function Get-KzTweakRow($t, [int]$TitleWidth) {
     $meta = @()
     $meta += (KC 'Dim') + 'Сейчас: ' + (KC (Get-KzStatusColor $st)) + $st.Text + (KC 'R')
     if ($t.Impact) { $meta += (KC 'Dim') + 'влияние: ' + (Get-KzImpactText $t) }
-    if ($t.Reboot) { $meta += (KC 'Dim') + 'нужна перезагрузка' + (KC 'R') }
+    if ($t.Reboot) { $meta += (KC 'Dim') + 'действует после перезагрузки' + (KC 'R') }
     $tags = Get-KzTagText $t
     if ($tags) { $meta += $tags }
     $detail += ($meta -join $script:KzDot)
@@ -175,7 +175,7 @@ function Show-KzTweak($t, [string[]]$Crumbs) {
         $top += '  ' + (KC 'Hi') + $t.Title + (KC 'R')
         $meta = @((KC 'Dim') + 'Сейчас: ' + (Get-KzStatusMark $st) + ' ' + (KC (Get-KzStatusColor $st)) + $st.Text + (KC 'R'))
         if ($t.Impact) { $meta += (KC 'Dim') + 'влияние на игру: ' + (Get-KzImpactText $t) }
-        if ($t.Reboot) { $meta += (KC 'Warn') + 'нужна перезагрузка' + (KC 'R') }
+        if ($t.Reboot) { $meta += (KC 'Dim') + 'действует после перезагрузки' + (KC 'R') }
         $tags = Get-KzTagText $t
         if ($tags) { $meta += $tags }
         $top += '  ' + ($meta -join $script:KzDot)

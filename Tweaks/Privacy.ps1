@@ -28,6 +28,22 @@ $script:KzTelemetryHosts = @(
     'settings-win.data.microsoft.com', 'watson.telemetry.microsoft.com', 'telemetry.microsoft.com'
 )
 
+# Автологгеры телеметрии — сеансы ETW, которые Windows запускает при загрузке даже при отключённой DiagTrack.
+# Имя раздела зависит от версии: в Windows 11 — Diagtrack-Listener, в Windows 10 — AutoLogger-Diagtrack-Listener.
+# Start=0 пишется только в существующие разделы: отсутствующий раздел Windows не читает, создавать его незачем.
+# Значение — Start по умолчанию в Windows.
+$script:KzAutologgerRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\WMI\Autologger'
+$script:KzTelemetryLoggers = [ordered]@{ 'Diagtrack-Listener' = 1; 'AutoLogger-Diagtrack-Listener' = 1; 'SQMLogger' = 0 }
+
+function Get-KzTelemetryLoggerEntries {
+    $list = @()
+    foreach ($n in $script:KzTelemetryLoggers.Keys) {
+        $p = "$script:KzAutologgerRoot\$n"
+        if (Test-KzRegKey $p) { $list += @(KReg $p 'Start' 0 -Default $script:KzTelemetryLoggers[$n]) }
+    }
+    return $list
+}
+
 Add-KzTweak @{
     Id = 'priv.telemetry'; Section = 'privacy'; Impact = 'Среднее'; Reboot = $true
     Title = 'Отключить телеметрию и отчёты об ошибках'
@@ -62,11 +78,10 @@ Add-KzTweak @{
         KReg 'HKCU:\Software\Microsoft\InputPersonalization\TrainedDataStore' 'HarvestContacts' 0
         KReg 'HKCU:\Software\Microsoft\Personalization\Settings' 'AcceptedPrivacyPolicy' 0
         KReg 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Search' 'DeviceHistoryEnabled' 0
-        KReg 'HKLM:\SYSTEM\CurrentControlSet\Control\WMI\Autologger\AutoLogger-Diagtrack-Listener' 'Start' 0 -Default 1
-        KReg 'HKLM:\SYSTEM\CurrentControlSet\Control\WMI\Autologger\SQMLogger' 'Start' 0 -Default 1
     )
     Apply = {
         param($Choice)
+        foreach ($e in @(Get-KzTelemetryLoggerEntries)) { Set-KzReg $e.Path $e.Name $e.Value $e.Type }
         foreach ($s in @('DiagTrack', 'dmwappushservice', 'WerSvc')) {
             Set-KzServiceStart $s 'Disabled' -StopNow
             Remove-KzRegKey "HKLM:\SYSTEM\CurrentControlSet\Services\$s\TriggerInfo"
@@ -75,8 +90,10 @@ Add-KzTweak @{
         Set-KzHostsBlock 'telemetry' $script:KzTelemetryHosts
         [void](Invoke-KzExternal 'ipconfig.exe' @('/flushdns'))
     }
+    Status = { Get-KzEntriesStatus (@((Get-KzTweak 'priv.telemetry').Registry) + @(Get-KzTelemetryLoggerEntries)) }
     Revert = { param($Data) Remove-KzHostsBlock 'telemetry' $script:KzTelemetryHosts }
     RevertDefault = {
+        foreach ($e in @(Get-KzTelemetryLoggerEntries)) { Set-KzReg $e.Path $e.Name $e.Default $e.Type }
         Set-KzServiceStart 'DiagTrack' 'Automatic'
         Set-KzServiceStart 'dmwappushservice' 'Manual'
         Set-KzServiceStart 'WerSvc' 'Manual'

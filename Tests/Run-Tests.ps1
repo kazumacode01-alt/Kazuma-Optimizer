@@ -223,6 +223,9 @@ if (-not $astOk) {
         # Службы, чтобы прошёл путь Set-KzServiceStart
         foreach ($s in @('DiagTrack', 'dmwappushservice', 'WerSvc', 'BDESVC', 'w32time')) { Set-KzReg "HKLM:\SYSTEM\CurrentControlSet\Services\$s" 'Start' 3 }
         Set-KzReg 'HKLM:\SYSTEM\CurrentControlSet\Services\DiagTrack\TriggerInfo\0' 'Type' 7
+        # Автологгеры телеметрии как в Windows 11: AutoLogger-Diagtrack-Listener (имя из Windows 10) нет
+        Set-KzReg "$script:KzAutologgerRoot\Diagtrack-Listener" 'Start' 1
+        Set-KzReg "$script:KzAutologgerRoot\SQMLogger" 'Start' 0
         # Уведомления и значки трея
         Set-KzReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Test.App' 'Enabled' 1
         Set-KzReg 'HKCU:\Control Panel\NotifyIconSettings\123' 'IsPromoted' 0
@@ -285,6 +288,23 @@ if (-not $astOk) {
     Assert ([int]$e.Value -eq 2) 'повторное применение сохраняет самое первое исходное значение' "сохранено: $($e.Value)"
     [void](Invoke-KzRevert $t)
     Assert ([int](Get-KzRegData 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' 'Win32PrioritySeparation' 0) -eq 2) 'после отката — исходное значение 2'
+
+    # Автологгеры телеметрии: Start=0 только в существующих разделах, статус их учитывает
+    $t = Get-KzTweak 'priv.telemetry'
+    $dl = "$script:KzAutologgerRoot\Diagtrack-Listener"
+    Initialize-Seed $t
+    $script:KzState = @{ Version = 1; Records = @{}; Flags = @{} }
+    [void](Invoke-KzApply $t)
+    Assert ([int](Get-KzRegData $dl 'Start' 1) -eq 0) 'телеметрия: автологгер Diagtrack-Listener выключен'
+    Assert (-not (Test-KzRegKey "$script:KzAutologgerRoot\AutoLogger-Diagtrack-Listener")) 'телеметрия: отсутствующий раздел автологгера не создаётся'
+    [void](Invoke-KzRevert $t)
+    Assert ([int](Get-KzRegData $dl 'Start' 0) -eq 1) 'телеметрия: после отката автологгер снова включён'
+    [void](Invoke-KzApply $t)
+    Set-KzReg $dl 'Start' 1
+    Clear-KzStatusCache
+    $st = Get-KzStatus $t
+    Assert ($st.State -eq 'Partial') 'телеметрия: включённый автологгер даёт статус «частично»' "$($st.State)/$($st.Text)"
+    [void](Invoke-KzRevert $t)
 
     # Защита песочницы: запись вне неё невозможна
     $blocked = $false

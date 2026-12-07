@@ -843,6 +843,18 @@ function New-KzStatus([string]$State, [string]$Text, [string]$Choice = $null) {
     [pscustomobject]@{ State = $State; Text = $Text; Choice = $Choice }
 }
 
+# Статус по записям KReg: применено / по умолчанию / частично (n из m); $null, если различать нечего.
+# Записи, у которых целевое значение совпадает со значением Windows по умолчанию, состояние не различают.
+function Get-KzEntriesStatus($Entries) {
+    $list = @(@($Entries) | Where-Object { $_ -and ((Test-KzDeleteMarker $_.Default) -or ("$($_.Value)" -ne "$($_.Default)")) })
+    if ($list.Count -eq 0) { return $null }
+    $n = 0
+    foreach ($e in $list) { if (Test-KzRegEntry $e) { $n++ } }
+    if ($n -eq $list.Count) { return (New-KzStatus 'Applied' 'применено') }
+    if ($n -eq 0) { return (New-KzStatus 'Default' 'по умолчанию') }
+    return (New-KzStatus 'Partial' "частично ($n/$($list.Count))")
+}
+
 function Get-KzStatusCore($Tweak) {
     $req = Test-KzRequirements $Tweak
     if (-not $req.Ok) { return (New-KzStatus 'NA' $req.Reason) }
@@ -877,15 +889,8 @@ function Get-KzStatusCore($Tweak) {
             }
             return (New-KzStatus 'Default' 'по умолчанию')
         }
-        # Значения, у которых целевое значение совпадает со значением Windows по умолчанию, состояние не различают
-        $entries = @($Tweak.Registry | Where-Object { (Test-KzDeleteMarker $_.Default) -or ("$($_.Value)" -ne "$($_.Default)") })
-        if ($entries.Count -gt 0) {
-            $n = 0
-            foreach ($e in $entries) { if (Test-KzRegEntry $e) { $n++ } }
-            if ($n -eq $entries.Count) { return (New-KzStatus 'Applied' 'применено') }
-            if ($n -eq 0) { return (New-KzStatus 'Default' 'по умолчанию') }
-            return (New-KzStatus 'Partial' "частично ($n/$($entries.Count))")
-        }
+        $es = Get-KzEntriesStatus $Tweak.Registry
+        if ($es) { return $es }
         if ($rec) {
             $d = ''
             try { $d = ([datetime]$rec.AppliedAt).ToString('dd.MM HH:mm') } catch { }

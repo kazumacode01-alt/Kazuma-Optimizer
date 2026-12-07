@@ -67,6 +67,8 @@ Tools\Fix-Encoding.ps1  Нормализация кодировок
 - иначе вариант, чьи записи совпадают с реестром;
 - иначе доля совпавших записей (без записей, где целевое значение равно значению по умолчанию).
 
+Ту же долю для своего набора записей считает `Get-KzEntriesStatus`. Пример — `priv.telemetry`: разделы автологгеров есть не во всех версиях Windows, поэтому записи для них собираются при выполнении и пишутся только в существующие разделы.
+
 ## 4. Каталог (Tweaks\*.ps1)
 
 ```powershell
@@ -122,6 +124,8 @@ powershell -NoProfile -File Tools\Fix-Encoding.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File Tests\Run-Tests.ps1        # должно быть «ошибок 0»
 powershell -NoProfile -ExecutionPolicy Bypass -File Core\Main.ps1 -Preview -NoColor -Width 110 -Height 34
 ```
+
+`-Preview` без прав администратора показывает неверные статусы части пунктов: разделы вроде `WMI\Autologger` недоступны для чтения и выглядят отсутствующими. Проверяй статусы в шелле администратора.
 
 Тесты проверяют:
 - кодировки и синтаксис PowerShell 5.1;

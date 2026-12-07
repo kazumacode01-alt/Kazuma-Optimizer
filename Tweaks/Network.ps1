@@ -6,6 +6,9 @@
 
 # Параметры драйвера сетевой карты. Пишутся ТОЛЬКО если драйвер их поддерживает
 # (есть описание в Ndi\Params или значение уже задано).
+# Не добавляй сюда S0MgcPkt и LTROBFF: драйвер Realtek сам записывает их при каждом запуске
+# (это его состояние, а не настройка), поэтому запись из реестра стирается при перезагрузке
+# и твик навсегда остаётся «частично».
 $script:KzNicTweaks = [ordered]@{
     # --- Энергосбережение: выкл ---
     '*EEE' = '0'; 'EEELinkAdvertisement' = '0'; 'AdvancedEEE' = '0'; 'EEEPlus' = '0'
@@ -13,7 +16,7 @@ $script:KzNicTweaks = [ordered]@{
     'PowerDownPll' = '0'; '*EnableDynamicPowerGating' = '0'; 'EnableD3ColdInS0' = '0'; 'DMACoalescing' = '0'
     '*SelectiveSuspend' = '0'; '*DeviceSleepOnDisconnect' = '0'; '*NicAutoPowerSaver' = '0'; 'ULPMode' = '0'
     'AutoPowerSaveModeEnabled' = '0'; 'EnableSavePowerNow' = '0'; 'EnablePowerManagement' = '0'; 'EnablePME' = '0'
-    'S0MgcPkt' = '0'; 'DynamicLTR' = '0'; 'LTROBFF' = '0'; 'EnableModernStandby' = '0'
+    'DynamicLTR' = '0'; 'EnableModernStandby' = '0'
     '*PacketCoalescing' = '0'
     # --- Пробуждение по сети: выкл ---
     '*WakeOnMagicPacket' = '0'; '*WakeOnPattern' = '0'; 'WakeOnLink' = '0'; 'S5WakeOnLan' = '0'; 'WolShutdownLinkSpeed' = '2'
