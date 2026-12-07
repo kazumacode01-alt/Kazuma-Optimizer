@@ -65,7 +65,7 @@ function Show-KzMainMenu {
         }
         $rows += [pscustomobject]@{ Hotkey = '9'; Data = 'diag'
             Text = (KC 'Key') + '9  ' + (KC 'Txt') + 'Диагностика системы'.PadRight($nameW) + (KC 'Dim') + 'что уже настроено и что мешает' + (KC 'R')
-            Detail = @('Проверка версии Windows, памяти (XMP/EXPO), видеокарты и драйвера, плана питания, HAGS, FSE, таймера, MMCSS и типа драйвера сети, VBS/HVCI, Защитника, обновлений и программ-«плацебо» в фоне (Process Lasso, ISLC, MemReduct, TimerResolution).') }
+            Detail = @('Версия Windows, память (XMP/EXPO, каналы), видеокарта (линия PCIe, Resizable BAR), частота монитора и к чему он подключён, диск с игрой, план питания, HAGS, FSE и режим экрана CS2, таймер, MMCSS, сеть (скорость кабеля, Wi-Fi, сторонние фильтры), VBS/HVCI, гипервизор, оверлеи, подсветка и программы-«плацебо» в фоне. M — замер прерываний и DPC по ядрам.') }
         $rows += [pscustomobject]@{ Hotkey = '0'; Data = 'rollback'
             Text = (KC 'Key') + '0  ' + (KC 'Txt') + 'Откат изменений и журнал'.PadRight($nameW) + (KC 'Dim') + "сохранено состояний: $($script:KzState.Records.Count)" + (KC 'R')
             Detail = @('Все применённые твики с исходными значениями, сохранёнными до изменения. Можно откатить любой твик или всё сразу. Здесь же журнал действий.') }

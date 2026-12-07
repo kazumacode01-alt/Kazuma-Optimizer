@@ -132,6 +132,21 @@ function Set-KzVdfValue($Nodes, [string[]]$Path, [string]$Value) {
     return $true
 }
 
+# Удаляет строковое значение (разделы не трогает). Возвращает $true, если значение было.
+function Remove-KzVdfValue($Nodes, [string[]]$Path) {
+    $parent = $Nodes
+    if ($Path.Count -gt 1) {
+        $p = Find-KzVdfNode $Nodes $Path[0..($Path.Count - 2)]
+        if (-not $p -or $null -eq $p.Children) { return $false }
+        $parent = $p.Children
+    }
+    $leaf = $Path[$Path.Count - 1]
+    for ($i = 0; $i -lt $parent.Count; $i++) {
+        if ($parent[$i].Key -ieq $leaf -and $null -eq $parent[$i].Children) { $parent.RemoveAt($i); return $true }
+    }
+    return $false
+}
+
 function ConvertFrom-KzVdfString([string]$Raw) {
     if ($null -eq $Raw) { return $null }
     if ($Raw.IndexOf('\') -lt 0) { return $Raw }

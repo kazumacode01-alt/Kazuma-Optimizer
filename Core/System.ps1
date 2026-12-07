@@ -21,6 +21,22 @@ function Get-KzValueNames([string]$Path) {
     try { return @($k.GetValueNames()) } finally { $k.Close() }
 }
 
+# Раздел существует и администратор может в него писать (часть разделов принадлежит TrustedInstaller).
+# Только открывает раздел с правом записи и сразу закрывает — ничего не меняет.
+function Test-KzRegWritable([string]$Path) {
+    $k = $null
+    try { $k = Open-KzRegKey $Path -Write } catch { return $false }
+    if (-not $k) { return $false }
+    $k.Close()
+    return $true
+}
+
+# Ryzen X3D с двумя кристаллами (CCD): драйвер AMD паркует CCD без 3D V-Cache, только если
+# Игровой режим и Xbox Game Bar включены — по ним он узнаёт, что запущена игра.
+function Test-KzDualCcdX3D {
+    return ([string]$script:KzSys.CpuName -match '\b(7900X3D|7950X3D|9900X3D|9950X3D)\b')
+}
+
 function Initialize-KzSystemInfo {
     if ($script:KzMode -eq 'Test') {
         $script:KzSys = [pscustomobject]@{
@@ -40,7 +56,8 @@ function Initialize-KzSystemInfo {
     $ramModules = @()
     try {
         $ramModules = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop | ForEach-Object {
-                [pscustomobject]@{ Capacity = [uint64]$_.Capacity; Speed = [int]$_.Speed; Configured = [int]$_.ConfiguredClockSpeed; Type = [int]$_.SMBIOSMemoryType; FormFactor = [int]$_.FormFactor }
+                [pscustomobject]@{ Capacity = [uint64]$_.Capacity; Speed = [int]$_.Speed; Configured = [int]$_.ConfiguredClockSpeed; Type = [int]$_.SMBIOSMemoryType; FormFactor = [int]$_.FormFactor
+                    Slot = (([string]$_.BankLabel + ' ' + [string]$_.DeviceLocator).Trim()) }
             })
     } catch { }
     $ramBytes = 0
@@ -117,8 +134,9 @@ function Get-KzSteamPath {
     return $null
 }
 
-function Get-KzCs2Path([string]$SteamPath) {
-    if (-not $SteamPath) { return $null }
+# Библиотеки Steam (папки, где лежит steamapps). Библиотека с CS2 (appid 730) — первой.
+function Get-KzSteamLibraries([string]$SteamPath) {
+    if (-not $SteamPath) { return @() }
     $libs = @($SteamPath)
     $lf = Read-KzVdfFile (Join-Path $SteamPath 'steamapps\libraryfolders.vdf')
     if ($lf) {
@@ -135,7 +153,22 @@ function Get-KzCs2Path([string]$SteamPath) {
             }
         }
     }
-    foreach ($lib in ($libs | Select-Object -Unique)) {
+    # Пути без учёта регистра: SteamPath в реестре обычно в нижнем регистре, а в libraryfolders.vdf — как на диске
+    $seen = @{}
+    $out = @()
+    foreach ($l in $libs) {
+        $p = ([string]$l).TrimEnd('\')
+        if (-not $p -or $seen.ContainsKey($p.ToLowerInvariant())) { continue }
+        $seen[$p.ToLowerInvariant()] = $true
+        $out += $p
+    }
+    return $out
+}
+
+function Get-KzCs2Path([string]$SteamPath) {
+    if (-not $SteamPath) { return $null }
+    $libs = @(Get-KzSteamLibraries $SteamPath)
+    foreach ($lib in $libs) {
         $dir = 'Counter-Strike Global Offensive'
         $acf = Read-KzVdfFile (Join-Path $lib 'steamapps\appmanifest_730.acf')
         if ($acf) {

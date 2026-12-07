@@ -95,6 +95,62 @@ Add-KzTweak @{
     RevertDefault = { foreach ($n in (Get-KzIntModKeys)) { Set-KzReg $n.Path '*InterruptModeration' '1' 'String' } }
 }
 
+# Параметры Wi-Fi адаптера. Значения не угадываются: берутся из списка вариантов самого драйвера (Ndi\Params\<имя>\enum).
+#   RoamAggressiveness / RoamingAggressiveness — минимальный вариант (реже ищет «точку получше»);
+#   MIMOPowerSaveMode — вариант «Нет SMPS / No SMPS» (без энергосбережения антенн);
+#   RoamingPreferredBandType — вариант с 5 ГГц (предпочтение, не запрет 2,4 ГГц).
+function Get-KzNicEnum([string]$ClassKey, [string]$Keyword) {
+    $p = "$ClassKey\Ndi\Params\$Keyword\enum"
+    $list = @()
+    foreach ($n in (Get-KzValueNames $p)) { if ($n -match '^\d+$') { $list += [pscustomobject]@{ Key = $n; Label = [string](Get-KzRegData $p $n '') } } }
+    return $list
+}
+
+function Get-KzWifiPlan {
+    $plan = @()
+    foreach ($nic in (Get-KzNicClassKeys)) {
+        if ($nic.Description -notmatch '(?i)Wi-?Fi|Wireless|WLAN|802\.11') { continue }
+        foreach ($kw in @('RoamAggressiveness', 'RoamingAggressiveness')) {
+            $opts = @(Get-KzNicEnum $nic.Path $kw)
+            if ($opts.Count -gt 0) { $plan += [pscustomobject]@{ Path = $nic.Path; Name = $kw; Value = (@($opts | Sort-Object { [int]$_.Key })[0].Key); Nic = $nic.Description } }
+        }
+        $mimo = @(Get-KzNicEnum $nic.Path 'MIMOPowerSaveMode' | Where-Object { $_.Label -match '(?i)no\s*smps|нет\s*smps' })
+        if ($mimo.Count -gt 0) { $plan += [pscustomobject]@{ Path = $nic.Path; Name = 'MIMOPowerSaveMode'; Value = $mimo[0].Key; Nic = $nic.Description } }
+        $band = @(Get-KzNicEnum $nic.Path 'RoamingPreferredBandType' | Where-Object { $_.Label -match '5\s*(ГГц|GHz)' })
+        if ($band.Count -gt 0) { $plan += [pscustomobject]@{ Path = $nic.Path; Name = 'RoamingPreferredBandType'; Value = $band[0].Key; Nic = $nic.Description } }
+    }
+    return $plan
+}
+
+Add-KzTweak @{
+    Id = 'net.wifi'; Section = 'network'; Impact = 'Среднее'; Reboot = $true
+    Title = 'Wi-Fi: реже искать другие точки, без энергосбережения антенн, 5 ГГц'
+    Description = 'При игре по Wi-Fi пинг регулярно подскакивает на десятки миллисекунд, когда адаптер уходит сканировать эфир в поисках «точки получше». Твик ставит минимальную агрессивность роуминга, выключает энергосбережение антенн (MIMO SMPS) и включает предпочтение диапазона 5 ГГц: там меньше помех от соседей, микроволновок и Bluetooth. Значения берутся из списка вариантов вашего драйвера, меняется только то, что он поддерживает (чаще всего Intel). Если в доме несколько точек доступа, ноутбук будет дольше держаться за дальнюю — это цена. Ещё сильнее помогает «Игровой сеанс CS2» с вариантом Wi-Fi и, конечно, кабель.'
+    Note = {
+        $plan = @(Get-KzWifiPlan)
+        if ($plan.Count -eq 0) { 'Wi-Fi адаптеров с такими параметрами не найдено.' }
+        else { 'Адаптеры: ' + ((@($plan | ForEach-Object { $_.Nic }) | Select-Object -Unique) -join '; ') + '. Параметров к изменению: ' + $plan.Count + '.' }
+    }
+    Apply = {
+        param($Choice)
+        foreach ($p in (Get-KzWifiPlan)) { Set-KzReg $p.Path $p.Name $p.Value 'String' }
+    }
+    Status = {
+        $plan = @(Get-KzWifiPlan)
+        if ($plan.Count -eq 0) { return (New-KzStatus 'NA' 'нет Wi-Fi') }
+        $ok = @($plan | Where-Object { (Get-KzRegData $_.Path $_.Name '') -eq $_.Value }).Count
+        if ($ok -eq $plan.Count) { New-KzStatus 'Applied' 'применено' }
+        elseif ($ok -eq 0) { New-KzStatus 'Default' 'по умолчанию' }
+        else { New-KzStatus 'Partial' "частично ($ok/$($plan.Count))" }
+    }
+    RevertDefault = {
+        foreach ($p in (Get-KzWifiPlan)) {
+            $d = Get-KzRegData "$($p.Path)\Ndi\Params\$($p.Name)" 'default' $null
+            if ($null -ne $d) { Set-KzReg $p.Path $p.Name ([string]$d) 'String' }
+        }
+    }
+}
+
 $script:KzSysProfile = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'
 Add-KzTweak @{
     Id = 'net.stack'; Section = 'network'; Impact = 'Низкое'
@@ -130,6 +186,24 @@ Add-KzTweak @{
     }
 }
 
+# Политика QoS в формате New-NetQosPolicy (Version 2.0): Protocol 2 = UDP, NetProfile 7 = все типы сетей
+$script:KzQosKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\QoS\KazumaOptimizer CS2'
+Add-KzTweak @{
+    Id = 'net.qos'; Section = 'network'; Impact = 'Низкое'; Reboot = $true
+    Title = 'Приоритет пакетов CS2 в сети (QoS, DSCP 46)'
+    Description = 'Политика QoS помечает UDP-пакеты cs2.exe классом DSCP 46 (Expedited Forwarding — как голосовые звонки). На Wi-Fi это работает сразу: WMM ставит такие пакеты в приоритетную очередь, и они меньше ждут свободного эфира, когда кто-то в сети качает или смотрит видео. По кабелю метку учитывает только роутер с QoS/SQM, а провайдер обычно её стирает — тогда эффекта нет, но и вреда тоже. Нужен «Планировщик пакетов QoS» в свойствах адаптера (включён по умолчанию). Действует после перезагрузки.'
+    Registry = @(
+        KReg $script:KzQosKey 'Version' '2.0' 'String'
+        KReg $script:KzQosKey 'AppName' 'cs2.exe' 'String'
+        KReg $script:KzQosKey 'Protocol' 2
+        KReg $script:KzQosKey 'DSCP' 46
+        KReg $script:KzQosKey 'NetProfile' 7
+        KReg $script:KzQosKey 'Precedence' 127
+        KReg 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\QoS' 'Do not use NLA' '1' 'String'
+    )
+    RevertDefault = { Remove-KzRegKeyIfEmpty $script:KzQosKey }
+}
+
 $ncsi = 'HKLM:\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet'
 $ncsiPol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator'
 Add-KzTweak @{
@@ -148,5 +222,87 @@ Add-KzTweak @{
         KReg $ncsiPol 'NoActiveProbe' '<delete>'
         KReg $ncsiPol 'DisablePassivePolling' '<delete>'
         KReg 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' 'DisabledComponents' 0x20
+    )
+}
+
+# NetBIOS через TCP/IP настраивается для каждого интерфейса отдельно
+$script:KzNetbtRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces'
+function Get-KzNetbtEntries {
+    @(Get-KzSubKeyNames $script:KzNetbtRoot | Where-Object { $_ -like 'Tcpip_*' } | ForEach-Object { KReg "$($script:KzNetbtRoot)\$_" 'NetbiosOptions' 2 -Default 0 })
+}
+
+Add-KzTweak @{
+    Id = 'net.noise'; Section = 'network'; Impact = 'Низкое'
+    Title = 'Без широковещательного шума: LLMNR, mDNS, NetBIOS'
+    Description = 'Windows постоянно рассылает и слушает в локальной сети запросы имён старых протоколов: LLMNR, mDNS и NetBIOS через TCP/IP. Каждый такой пакет будит сетевой стек и процессор, а в общежитии или большой квартирной сети их сотни в минуту. Заодно закрывается известная атака с подменой имён (LLMNR/NBT-NS). Имена в сети по-прежнему находятся через DNS. Перестанут работать: поиск старых сетевых папок по имени без DNS и обнаружение части устройств по mDNS (некоторые принтеры, Chromecast из приложений Windows).'
+    Registry = @(
+        KReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' 'EnableMulticast' 0
+        KReg 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters' 'EnableMDNS' 0
+    )
+    Apply = {
+        param($Choice)
+        foreach ($e in @(Get-KzNetbtEntries)) { Set-KzReg $e.Path $e.Name $e.Value }
+    }
+    Status = { Get-KzEntriesStatus (@((Get-KzTweak 'net.noise').Registry) + @(Get-KzNetbtEntries)) }
+    RevertDefault = { foreach ($e in @(Get-KzNetbtEntries)) { Set-KzReg $e.Path $e.Name $e.Default } }
+}
+
+# Протоколы обнаружения топологии (LLDP и LLTD): рассылают и принимают служебные кадры, для игры бесполезны
+$script:KzDiscoveryBindings = @('ms_lldp', 'ms_lltdio', 'ms_rspndr')
+function Get-KzDiscoveryBindings {
+    if ($script:KzMode -eq 'Test') { return @() }
+    try {
+        $names = @(Get-NetAdapter -Physical -ErrorAction Stop | ForEach-Object { $_.Name })
+        if ($names.Count -eq 0) { return @() }
+        return @(Get-NetAdapterBinding -Name $names -ComponentID $script:KzDiscoveryBindings -ErrorAction SilentlyContinue)
+    } catch { return @() }
+}
+
+Add-KzTweak @{
+    Id = 'net.bindings'; Section = 'network'; Impact = 'Низкое'
+    Title = 'Отвязать протоколы обнаружения сети (LLDP, LLTD) от адаптеров'
+    Description = 'Протокол LLDP и два компонента LLTD («Карта сети» из Windows 7) привязаны к каждому сетевому адаптеру и обрабатывают служебные кадры, которые рассылают роутеры и другие ПК. Для игры они бесполезны: меньше компонентов — меньше работы на пути каждого входящего пакета. TCP/IP, общий доступ к файлам и планировщик QoS не трогаются. Сторонние фильтры в стеке (cFosSpeed, Killer, VPN-драйверы) показывает Диагностика.'
+    Apply = {
+        param($Choice)
+        $bind = @(Get-KzDiscoveryBindings | Where-Object { $_.Enabled })
+        $done = Invoke-KzAction 'Отвязка LLDP и LLTD от физических адаптеров' {
+            foreach ($b in $bind) {
+                try { Disable-NetAdapterBinding -Name $b.Name -ComponentID $b.ComponentID -ErrorAction Stop; "$($b.Name)|$($b.ComponentID)" } catch { }
+            }
+        }
+        Set-KzData 'Disabled' @($done | Where-Object { $_ })
+    }
+    Revert = {
+        param($Data)
+        $list = @($Data.Disabled | Where-Object { $_ })
+        if ($list.Count -eq 0) { return }
+        Invoke-KzAction 'Привязка LLDP и LLTD обратно' {
+            foreach ($x in $list) { $p = $x -split '\|'; Enable-NetAdapterBinding -Name $p[0] -ComponentID $p[1] -ErrorAction SilentlyContinue }
+        }
+    }
+    RevertDefault = {
+        $bind = @(Get-KzDiscoveryBindings | Where-Object { -not $_.Enabled })
+        Invoke-KzAction 'Привязка LLDP и LLTD ко всем адаптерам' {
+            foreach ($b in $bind) { Enable-NetAdapterBinding -Name $b.Name -ComponentID $b.ComponentID -ErrorAction SilentlyContinue }
+        }
+    }
+    Status = {
+        if ($script:KzMode -eq 'Test') { return (New-KzStatus 'Unknown' '') }
+        $all = @(Get-KzDiscoveryBindings)
+        if ($all.Count -eq 0) { return (New-KzStatus 'NA' 'нет данных') }
+        $on = @($all | Where-Object { $_.Enabled }).Count
+        if ($on -eq 0) { New-KzStatus 'Applied' 'отвязаны' }
+        elseif ($on -eq $all.Count) { New-KzStatus 'Default' 'по умолчанию' }
+        else { New-KzStatus 'Partial' "частично ($($all.Count - $on)/$($all.Count))" }
+    }
+}
+
+Add-KzTweak @{
+    Id = 'net.background'; Section = 'network'; Impact = 'Низкое'
+    Title = 'Без P2P-раздачи обновлений и автообновления Store'
+    Description = 'Оптимизация доставки (Delivery Optimization) раздаёт скачанные обновления другим компьютерам через ваш исходящий канал. Когда он забит, пакеты игры встают в очередь в роутере (bufferbloat), и пинг прыгает. Магазин Microsoft тем временем сам скачивает и ставит обновления приложений. Твик оставляет загрузку обновлений только напрямую с серверов Microsoft, без раздачи, и выключает автообновление приложений Store — обновлять их можно вручную в Магазине. Эти же значения ставит ручной режим и полная блокировка обновлений, отдельный пункт нужен, если обновления у вас автоматические.'
+    Registry = @(
+        KReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' 'DODownloadMode' 0
+        KReg 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore' 'AutoDownload' 2
     )
 }

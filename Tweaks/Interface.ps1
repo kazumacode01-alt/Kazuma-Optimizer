@@ -37,14 +37,28 @@ Add-KzTweak @{
     )
 }
 
+$acc = 'HKCU:\Control Panel\Accessibility'
+Add-KzTweak @{
+    Id = 'ui.hotkeys'; Section = 'interface'; Impact = 'Низкое'
+    Title = 'Без окон залипания клавиш и приглушения звука игры'
+    Description = 'Пять нажатий Shift, долгое удержание правого Shift или Num Lock открывают окна специальных возможностей (залипание клавиш, фильтрация ввода, озвучивание переключения). Окно сворачивает игру посреди раунда, а из эксклюзивного полного экрана выкидывает на рабочий стол. Твик отключает только эти горячие клавиши, сами функции остаются в Параметрах. Заодно Windows перестаёт приглушать звук игры на 80 %, когда в Discord или другом приложении связи начинается звонок. FPS не меняется — это защита от вылета из игры. Применится после повторного входа в систему.'
+    Registry = @(
+        KReg "$acc\StickyKeys" 'Flags' '506' 'String' -Default '510'
+        KReg "$acc\Keyboard Response" 'Flags' '122' 'String' -Default '126'
+        KReg "$acc\ToggleKeys" 'Flags' '58' 'String' -Default '62'
+        KReg 'HKCU:\Software\Microsoft\Multimedia\Audio' 'UserDuckingPreference' 3
+    )
+}
+
 Add-KzTweak @{
     Id = 'ui.taskbar'; Section = 'interface'; Impact = 'Низкое'; RestartExplorer = $true
     Title = 'Панель задач: без виджетов, поиска и «Представления задач»'
-    Description = 'Убирает поле поиска и кнопку «Представление задач», выключает виджеты и ленту новостей (процесс Widgets и его WebView больше не работают в фоне), показывает все значки в трее. Кнопка виджетов в Windows 11 защищена драйвером UCPD — запись идёт через копию reg.exe.'
+    Description = 'Убирает поле поиска и кнопку «Представление задач», выключает виджеты и ленту новостей (процесс Widgets и его WebView больше не работают в фоне), показывает все значки в трее и убирает секунды из часов (Проводник перерисовывает их каждую секунду). Кнопка виджетов в Windows 11 защищена драйвером UCPD — запись идёт через копию reg.exe.'
     Registry = @(
         KReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' 'SearchboxTaskbarMode' 0 -Default 1
         KReg $advI 'ShowTaskViewButton' 0 -Default 1
         KReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer' 'EnableAutoTray' 0 -Default 1
+        KReg $advI 'ShowSecondsInSystemClock' 0 -Default 0
     )
     Apply = {
         param($Choice)
@@ -58,8 +72,10 @@ Add-KzTweak @{
     }
     Revert = {
         param($Data)
-        $v = if ($Data -and $null -ne $Data.TaskbarDa) { $Data.TaskbarDa } else { 1 }
-        Set-KzRegViaCopiedRegExe $script:KzAdvKey 'TaskbarDa' $v
+        # UCPD может не дать ядру вернуть значение обычным путём — повторяем через копию reg.exe.
+        # Значения до применения не было — удаляем (а не ставим 1), чтобы вернуть ровно исходное состояние.
+        if ($Data -and $null -ne $Data.TaskbarDa) { Set-KzRegViaCopiedRegExe $script:KzAdvKey 'TaskbarDa' $Data.TaskbarDa }
+        else { Remove-KzRegViaCopiedRegExe $script:KzAdvKey 'TaskbarDa' }
     }
     RevertDefault = { Set-KzRegViaCopiedRegExe $script:KzAdvKey 'TaskbarDa' 1 }
 }

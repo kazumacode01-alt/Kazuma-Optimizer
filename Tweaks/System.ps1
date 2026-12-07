@@ -76,6 +76,16 @@ Add-KzTweak @{
 }
 
 Add-KzTweak @{
+    Id = 'power.throttling'; Section = 'system'; Impact = 'Низкое'; Reboot = $true
+    Title = 'Без Power Throttling (EcoQoS) и оценки энергопотребления'
+    Description = 'Power Throttling (EcoQoS) переводит «фоновые» с точки зрения Windows процессы на энергоэффективные ядра и низкие частоты. Под раздачу попадают Discord, OBS, браузер с трансляцией и сама игра на секунды после Alt+Tab — отсюда подлагивания. Твик выключает его для всей системы и заодно отключает постоянную оценку энергопотребления каждого процесса (страница «Батарея» в Параметрах). Сильнее всего заметно на процессорах Intel с E-ядрами и на ноутбуках со схемой «Сбалансированная»; от батареи ноутбук проработает немного меньше.'
+    Registry = @(
+        KReg 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling' 'PowerThrottlingOff' 1
+        KReg 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'EnergyEstimationEnabled' 0 -Default 1
+    )
+}
+
+Add-KzTweak @{
     Id = 'power.hibernate'; Section = 'system'; Impact = 'Низкое'; Reboot = $true
     Title = 'Отключить быстрый запуск и гибернацию'
     Description = 'Быстрый запуск — это гибернация ядра: при «выключении» драйверы и таймеры не перезапускаются, и система неделями работает без настоящей перезагрузки, накапливая состояние. Без него каждое включение — чистый старт. Заодно удаляется hiberfil.sys (освобождает несколько гигабайт). Режим сна продолжает работать.'
@@ -97,6 +107,12 @@ Add-KzTweak @{
         @{ Key = 'gui'; Label = 'Открыть Device Tweaker (окно, рекомендуется)'; Recommended = $true; Apply = { [void](Invoke-KzScript 'device_tweaker.ps1') } }
         @{ Key = 'auto'; Label = 'Автоматическая оптимизация без окна (с резервной копией)'; Apply = { [void](Invoke-KzScript 'device_tweaker.ps1' @('-AutoOptimize', '-Backup', 'yes', '-NicMsi', 'yes')) } }
     )
+}
+
+Add-KzTweak @{
+    Id = 'tool.interrupts'; Section = 'system'; Kind = 'Tool'; Impact = ''; NoRevert = $true; Screen = 'Show-KzInterrupts'
+    Title = 'Замер прерываний и DPC по ядрам'
+    Description = 'Показывает, сколько времени каждое ядро тратит на прерывания (ISR) и отложенные вызовы драйверов (DPC), и текущее разрешение системного таймера. Так видно, сработал ли Device Tweaker (прерывания разъехались по разным ядрам), не перегружено ли ядро 0 и не держит ли какая-то программа таймер 0,5 мс. Замер — 10 секунд в простое или 20 секунд в игре. Ничего не меняет.'
 }
 
 Add-KzTweak @{
@@ -159,6 +175,35 @@ Add-KzTweak @{
             return (New-KzStatus 'Applied' "фикс. $gb ГБ" $key)
         }
         return (New-KzStatus 'Default' 'по выбору системы')
+    }
+}
+
+Add-KzTweak @{
+    Id = 'sys.shadercache'; Section = 'system'; Impact = 'Низкое'
+    Title = 'Не удалять кэш шейдеров DirectX автоматически'
+    Description = 'Задача очистки диска (SilentCleanup) и «Контроль памяти» периодически удаляют кэш шейдеров DirectX. После этого CS2 заново компилирует шейдеры, и первые матчи идут со статтерами. Твик запрещает только автоматическую очистку этого кэша: вручную через «Очистку диска» его по-прежнему можно удалить (это нужно после смены драйвера, если появились артефакты). Кэш занимает от сотен мегабайт до нескольких гигабайт.'
+    Registry = @(KReg 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\D3D Shader Cache' 'Autorun' 0 -Default 1)
+}
+
+Add-KzTweak @{
+    Id = 'sys.idletasks'; Section = 'system'; Kind = 'Action'; Impact = ''; NoRevert = $true
+    Title = 'Выполнить отложенные фоновые задачи сейчас'
+    Description = 'После обновлений Windows, .NET и драйверов система неделю доделывает работу «в простое»: компилирует сборки .NET (mscorsvw.exe грузит процессор на минуты), выполняет задачи обслуживания, оптимизирует диски. Простоем Windows считает и разминку, когда вы не трогаете мышь. Этот пункт делает всё сразу, пока вы рядом: компиляция отложенных сборок .NET, задачи простоя, TRIM для SSD. Займёт от минуты до получаса — запускайте после обновлений и не перед матчем.'
+    Apply = {
+        param($Choice)
+        $net = Join-Path $env:SystemRoot 'Microsoft.NET'
+        foreach ($fw in @('Framework64', 'Framework')) {
+            $ngen = Join-Path $net "$fw\v4.0.30319\ngen.exe"
+            if (-not (Test-Path -LiteralPath $ngen)) { continue }
+            Write-Host "  .NET ($fw): компиляция отложенных сборок..." -ForegroundColor Cyan
+            $r = Invoke-KzExternal $ngen @('executeQueuedItems')
+            Write-Host $(if ($r.ExitCode -eq 0) { '      готово' } else { "      код $($r.ExitCode)" }) -ForegroundColor DarkGray
+        }
+        Write-Host '  Задачи простоя Windows (выполняются в фоне ещё несколько минут)...' -ForegroundColor Cyan
+        [void](Invoke-KzExternal 'rundll32.exe' @('advapi32.dll,ProcessIdleTasks'))
+        Write-Host '  Оптимизация дисков: TRIM для SSD, дефрагментация HDD...' -ForegroundColor Cyan
+        $r = Invoke-KzExternal 'defrag.exe' @('/C', '/O', '/H')
+        Write-Host $(if ($r.ExitCode -eq 0) { '      готово' } else { "      код $($r.ExitCode)" }) -ForegroundColor DarkGray
     }
 }
 

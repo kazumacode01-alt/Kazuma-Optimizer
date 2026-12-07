@@ -51,6 +51,70 @@ Add-KzTweak @{
     }
 }
 
+# Исключения Защитника для тех, кто его оставляет: библиотеки Steam, кэши шейдеров и процесс cs2.exe
+function Get-KzDefenderTargets {
+    $paths = @()
+    foreach ($lib in (Get-KzSteamLibraries $script:KzSys.SteamPath)) {
+        $p = Join-Path $lib 'steamapps'
+        if (Test-Path -LiteralPath $p) { $paths += $p }
+    }
+    if ($env:LOCALAPPDATA) {
+        foreach ($rel in @('NVIDIA\DXCache', 'NVIDIA\GLCache', 'D3DSCache', 'AMD\DxCache', 'AMD\DxcCache')) {
+            $p = Join-Path $env:LOCALAPPDATA $rel
+            if (Test-Path -LiteralPath $p) { $paths += $p }
+        }
+    }
+    [pscustomobject]@{ Paths = $paths; Processes = @('cs2.exe') }
+}
+
+function Get-KzMpPreference {
+    if ($script:KzMode -eq 'Test') { return $null }
+    try { return (Get-MpPreference -ErrorAction Stop) } catch { return $null }
+}
+
+Add-KzTweak @{
+    Id = 'sec.defender.excl'; Section = 'security'; Impact = 'Низкое'; Tags = @('Защита')
+    Title = 'Защитник: исключения для Steam, CS2 и кэша шейдеров'
+    Description = 'Мягкая альтернатива отключению Защитника — для тех, кто не хочет идти в Безопасный режим или оставляет его ради безопасности. Защитник перестаёт проверять папки библиотек Steam, кэши шейдеров NVIDIA/AMD/DirectX и всё, что открывает процесс cs2.exe. Загрузка карт и компиляция шейдеров больше не ждут антивирус, а запись кэша посреди матча не вызывает статтер. Цена: вредоносный файл в этих папках Защитник не заметит — ставьте в библиотеку Steam только игры из Steam. Если Защитник уже выключен, пункт не нужен.'
+    Note = {
+        $t = Get-KzDefenderTargets
+        "Будут исключены папки ($(@($t.Paths).Count)): " + ((@($t.Paths) | Select-Object -First 4) -join '; ') + $(if (@($t.Paths).Count -gt 4) { '; ...' }) + '; процесс cs2.exe.'
+    }
+    Apply = {
+        param($Choice)
+        $t = Get-KzDefenderTargets
+        $newPaths = @($t.Paths); $newProcs = @($t.Processes)
+        if ($script:KzMode -ne 'Test') {
+            $pref = Get-KzMpPreference
+            if (-not $pref) { throw 'Защитник выключен или недоступен — исключения не нужны.' }
+            $newPaths = @($newPaths | Where-Object { @($pref.ExclusionPath) -notcontains $_ })
+            $newProcs = @($newProcs | Where-Object { @($pref.ExclusionProcess) -notcontains $_ })
+        }
+        if ($newPaths.Count -gt 0) { Invoke-KzAction "Защитник: исключить папки ($($newPaths.Count))" { Add-MpPreference -ExclusionPath $newPaths -ErrorAction Stop } }
+        if ($newProcs.Count -gt 0) { Invoke-KzAction 'Защитник: исключить процесс cs2.exe' { Add-MpPreference -ExclusionProcess $newProcs -ErrorAction Stop } }
+        Set-KzData 'Paths' $newPaths
+        Set-KzData 'Processes' $newProcs
+    }
+    Revert = {
+        param($Data)
+        $paths = @($Data.Paths | Where-Object { $_ }); $procs = @($Data.Processes | Where-Object { $_ })
+        if ($paths.Count -gt 0) { Invoke-KzAction 'Защитник: убрать исключения папок' { Remove-MpPreference -ExclusionPath $paths -ErrorAction SilentlyContinue } }
+        if ($procs.Count -gt 0) { Invoke-KzAction 'Защитник: убрать исключение cs2.exe' { Remove-MpPreference -ExclusionProcess $procs -ErrorAction SilentlyContinue } }
+    }
+    Status = {
+        if ($script:KzMode -eq 'Test') { return (New-KzStatus 'Unknown' '') }
+        $pref = Get-KzMpPreference
+        if (-not $pref) { return (New-KzStatus 'NA' 'Защитник выключен') }
+        $t = Get-KzDefenderTargets
+        $all = @($t.Paths) + @($t.Processes)
+        $have = @(@($pref.ExclusionPath) + @($pref.ExclusionProcess) | Where-Object { $_ })
+        $ok = @($all | Where-Object { $have -contains $_ }).Count
+        if ($ok -eq $all.Count) { New-KzStatus 'Applied' 'исключения есть' }
+        elseif ($ok -eq 0) { New-KzStatus 'Default' 'нет исключений' }
+        else { New-KzStatus 'Partial' "частично ($ok/$($all.Count))" }
+    }
+}
+
 Add-KzTweak @{
     Id = 'sec.updates'; Section = 'security'; Kind = 'Tool'; Impact = 'Среднее'; Tags = @('Защита'); NoRevert = $true; Reboot = $true
     Title = 'Обновления Windows'

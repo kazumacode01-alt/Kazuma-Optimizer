@@ -102,16 +102,95 @@ Add-KzTweak @{
     }
 }
 
+# Прочие сеансы ETW, которые Windows запускает при загрузке. Каждое событие, которое они собирают, стоит
+# процессорного времени; LwtNetLog пишет события сетевого стека — прямо на пути пакетов.
+# Не трогаем: EventLog-* (журналы событий), UBPM (на нём работают триггеры служб и задач), NtfsLog.
+# Часть разделов (NetCore, RadioMgr) принадлежит TrustedInstaller — их пропускаем, иначе пункт навсегда «частично».
+$script:KzEtwLoggers = @('LwtNetLog', 'WiFiSession', 'WiFiDriverIHVSession', 'WdiContextLog', 'DiagLog', 'Circular Kernel Context Logger', 'ReFSLog', 'Microsoft-Windows-Rdp-Graphics-RdpIdd-Trace')
+function Get-KzEtwEntries {
+    $list = @()
+    foreach ($n in $script:KzEtwLoggers) {
+        $p = "$script:KzAutologgerRoot\$n"
+        if (Test-KzRegWritable $p) { $list += @(KReg $p 'Start' 0 -Default 1) }
+    }
+    return $list
+}
+
+Add-KzTweak @{
+    Id = 'priv.etw'; Section = 'privacy'; Impact = 'Низкое'; Reboot = $true
+    Title = 'Отключить лишние сеансы трассировки (ETW)'
+    Description = 'Кроме телеметрии, Windows при загрузке запускает ещё десяток сеансов трассировки событий (ETW) для собственной диагностики: сетевой стек (LwtNetLog), Wi-Fi, инфраструктура диагностики, контекст ядра, ReFS, удалённый рабочий стол. Каждое собранное событие стоит процессорного времени, а сетевые сеансы пишут события на пути каждого пакета. Журналы событий Windows и триггеры служб не трогаются. Перестанут работать отчёты о Wi-Fi (netsh wlan show wlanreport) и часть встроенных средств устранения неполадок.'
+    Note = { $n = @(Get-KzEtwEntries).Count; "Сеансов, которые можно отключить на этом ПК: $n из $($script:KzEtwLoggers.Count)." }
+    Apply = {
+        param($Choice)
+        foreach ($e in @(Get-KzEtwEntries)) { Set-KzReg $e.Path $e.Name $e.Value }
+    }
+    Status = {
+        $s = Get-KzEntriesStatus @(Get-KzEtwEntries)
+        if ($s) { $s } else { New-KzStatus 'NA' 'нет сеансов' }
+    }
+    RevertDefault = { foreach ($e in @(Get-KzEtwEntries)) { Set-KzReg $e.Path $e.Name $e.Default } }
+}
+
+# Задачи диагностики и обслуживания, которые запускаются «в простое» — в том числе в разминке, когда мышь не трогают
+$script:KzMaintTasks = @(
+    '\Microsoft\Windows\Power Efficiency Diagnostics\AnalyzeSystem'
+    '\Microsoft\Windows\Diagnosis\Scheduled'
+    '\Microsoft\Windows\DiskFootprint\Diagnostics'
+    '\Microsoft\Windows\Maintenance\WinSAT'
+    '\Microsoft\Windows\MemoryDiagnostic\ProcessMemoryDiagnosticEvents'
+    '\Microsoft\Windows\MemoryDiagnostic\RunFullMemoryDiagnostic'
+    '\Microsoft\Windows\Location\Notifications'
+    '\Microsoft\Windows\Location\WindowsActionDialog'
+    '\Microsoft\Windows\Shell\FamilySafetyMonitor'
+    '\Microsoft\Windows\Shell\FamilySafetyRefreshTask'
+    '\Microsoft\Windows\WDI\ResolutionHost'
+    '\Microsoft\Windows\NetTrace\GatherNetworkInfo'
+    '\Microsoft\Windows\Speech\SpeechModelDownloadTask'
+)
+$maint = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance'
+Add-KzTweak @{
+    Id = 'priv.maintenance'; Section = 'privacy'; Impact = 'Низкое'
+    Title = 'Без автоматического обслуживания и фоновой диагностики'
+    Description = 'Автоматическое обслуживание Windows запускается, когда система считает компьютер простаивающим, — в том числе в разминке, если не трогать мышь: проверка дисков, оптимизация, диагностика энергопотребления и памяти, WinSAT, семейная безопасность. Твик выключает автоматическое обслуживание и пробуждение ради него, 13 задач диагностики и ежемесячный запуск средства удаления вредоносных программ (MRT) через Windows Update. TRIM для SSD продолжает работать при удалении файлов; полную оптимизацию дисков и прочие задачи раз в месяц запускайте пунктом «Выполнить отложенные фоновые задачи сейчас».'
+    Registry = @(
+        KReg $maint 'MaintenanceDisabled' 1
+        KReg $maint 'WakeUp' 0
+        KReg 'HKLM:\SOFTWARE\Policies\Microsoft\MRT' 'DontOfferThroughWUAU' 1
+    )
+    Apply = {
+        param($Choice)
+        foreach ($t in $script:KzMaintTasks) { Set-KzTaskEnabled $t $false }
+    }
+    RevertDefault = {
+        foreach ($t in $script:KzMaintTasks) { if (Get-KzTaskState $t) { Set-KzTaskEnabledCore $t $true } }
+    }
+}
+
+Add-KzTweak @{
+    Id = 'priv.location'; Section = 'privacy'; Impact = 'Низкое'
+    Title = 'Отключить определение местоположения'
+    Description = 'Служба геолокации периодически определяет местоположение по окружающим сетям Wi-Fi — для этого адаптер сканирует эфир, что на Wi-Fi даёт скачки пинга, а на кабеле просто тратит ресурсы. Твик запрещает определение местоположения политикой и отключает службу. Перестанут работать: «Поиск устройства», погода и карты по текущему месту, автоматический выбор часового пояса (пункт «Время» ставит пояс вручную).'
+    Registry = @(
+        KReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors' 'DisableLocation' 1
+        KReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors' 'DisableWindowsLocationProvider' 1
+    )
+    Apply = { param($Choice) Set-KzServiceStart 'lfsvc' 'Disabled' -StopNow }
+    RevertDefault = { Set-KzServiceStart 'lfsvc' 'Manual' }
+}
+
 $ai = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI'
 Add-KzTweak @{
-    Id = 'priv.ai'; Section = 'privacy'; Impact = 'Низкое'
-    Title = 'Отключить Copilot и Recall'
-    Description = 'Политики запрета Recall (снимки экрана и их анализ ИИ) и Copilot, скрытие кнопки Copilot на панели задач, удаление приложения Copilot для всех пользователей. Recall на поддерживаемых ПК постоянно делает снимки экрана и индексирует их в фоне. Само приложение Copilot удаляется без возврата (можно поставить из Store).'
+    Id = 'priv.ai'; Section = 'privacy'; Impact = 'Низкое'; Reboot = $true
+    Title = 'Отключить Copilot, Recall и Click to Do'
+    Description = 'Политики запрета Recall (снимки экрана и их анализ ИИ), Click to Do и Copilot, скрытие кнопки Copilot на панели задач, удаление приложения Copilot для всех пользователей. В Windows 11 24H2 и новее компонент Recall ещё и отключается целиком (его можно включить обратно в «Компонентах Windows» или откатом). Recall на поддерживаемых ПК постоянно делает снимки экрана и индексирует их в фоне. Само приложение Copilot удаляется без возврата (можно поставить из Store).'
     Registry = @(
         KReg $ai 'AllowRecall' 0
         KReg $ai 'AllowRecallEnablement' 0
         KReg $ai 'DisableAIDataAnalysis' 1
+        KReg $ai 'DisableClickToDo' 1
         KReg 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'DisableAIDataAnalysis' 1
+        KReg 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'DisableClickToDo' 1
         KReg 'HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot' 'TurnOffWindowsCopilot' 1
         KReg 'HKLM:\Software\Policies\Microsoft\Windows\WindowsCopilot' 'TurnOffWindowsCopilot' 1
         KReg $ai 'RemoveMicrosoftCopilotApp' 1
@@ -124,6 +203,23 @@ Add-KzTweak @{
             Get-AppxPackage -AllUsers -Name '*Copilot*' -ErrorAction SilentlyContinue | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
             Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*Copilot*' } |
                 Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Out-Null
+        }
+        # Компонент Recall есть в Windows 11 24H2 (сборка 26100) и новее
+        if ($script:KzSys.Build -ge 26100) {
+            $was = Invoke-KzAction 'Отключение компонента Windows «Recall»' {
+                $f = Get-WindowsOptionalFeature -Online -FeatureName 'Recall' -ErrorAction SilentlyContinue
+                if ($f -and [string]$f.State -eq 'Enabled') {
+                    Disable-WindowsOptionalFeature -Online -FeatureName 'Recall' -NoRestart -ErrorAction SilentlyContinue | Out-Null
+                    'Enabled'
+                }
+            }
+            if ($was -eq 'Enabled') { Set-KzData 'RecallFeature' 'Enabled' }
+        }
+    }
+    Revert = {
+        param($Data)
+        if ($Data -and $Data.RecallFeature -eq 'Enabled') {
+            Invoke-KzAction 'Включение компонента Windows «Recall»' { Enable-WindowsOptionalFeature -Online -FeatureName 'Recall' -NoRestart -ErrorAction SilentlyContinue | Out-Null }
         }
     }
 }
@@ -167,6 +263,21 @@ Add-KzTweak @{
         KReg $cdm 'SubscribedContent-353696Enabled' 0
         KReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement' 'ScoobeSystemSettingEnabled' 0
         KReg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Chat' 'ChatIcon' 3
+    )
+}
+
+$ws = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'
+Add-KzTweak @{
+    Id = 'priv.search'; Section = 'privacy'; Impact = 'Низкое'; RestartExplorer = $true
+    Title = 'Поиск в «Пуске» без Bing и интернета'
+    Description = 'Каждая буква в поиске меню «Пуск» уходит запросом в Bing, а SearchHost держит в фоне веб-движок для показа результатов из интернета. Твик оставляет только локальный поиск: приложения, файлы, параметры. Он работает быстрее и не ходит в сеть. Результатов из интернета и подсказок Bing в «Пуске» больше не будет.'
+    Registry = @(
+        KReg 'HKCU:\Software\Policies\Microsoft\Windows\Explorer' 'DisableSearchBoxSuggestions' 1
+        KReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' 'BingSearchEnabled' 0
+        KReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' 'CortanaConsent' 0
+        KReg $ws 'ConnectedSearchUseWeb' 0
+        KReg $ws 'DisableWebSearch' 1
+        KReg $ws 'AllowCloudSearch' 0
     )
 }
 

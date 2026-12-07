@@ -64,6 +64,10 @@ Write-KzLog "Запуск Kazuma Optimizer $($script:KzVersion): $($script:KzSys
 try {
     # Цвета ANSI для дочерних скриптов (таблица служб и др.)
     if ((Get-KzRegData 'HKCU:\Console' 'VirtualTerminalLevel' 0) -ne 1) { Set-KzReg 'HKCU:\Console' 'VirtualTerminalLevel' 1 }
+    # Игровой сеанс CS2 прервался (окно закрыли посреди игры) — возвращаем его временные настройки
+    if ((Get-KzFlag 'GameSession') -and -not (Get-Process cs2 -ErrorAction SilentlyContinue)) {
+        try { [void](Restore-KzGameSession) } catch { Write-KzLog "Игровой сеанс: не удалось вернуть настройки: $($_.Exception.Message)" 'ERR' }
+    }
     Initialize-KzConsole
     Show-KzMainMenu
 } catch {

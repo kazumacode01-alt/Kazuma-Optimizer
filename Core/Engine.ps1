@@ -9,7 +9,7 @@
 #  Тест Tests\Run-Tests.ps1 проверяет это правило по AST.
 # =====================================================================
 
-$script:KzVersion         = '2.0.0'
+$script:KzVersion         = '2.1.0'
 $script:KzMode            = 'Live'      # Live | ReadOnly | Test
 $script:KzRoot            = $null
 $script:KzDataDir         = $null
@@ -35,7 +35,9 @@ $script:KzReadOnlyAllow = @(
     '^powercfg (/|-)(getactivescheme|list|l|query|q|qh|aliases|a)\b',
     '^sc (query|qc|queryex)\b',
     '^fsutil behavior query\b',
-    '^schtasks /query\b'
+    '^schtasks /query\b',
+    '^nvidia-smi (--query-gpu=|-q\b)',
+    '^netsh wlan show interfaces$'
 )
 
 # ---------------------------------------------------------------------
@@ -375,6 +377,24 @@ function Set-KzRegViaCopiedRegExe {
     try {
         $r = Invoke-KzExternal $copy @('add', $loc.Display, '/v', $Name, '/t', $regType, '/d', "$Value", '/f')
         if ($r.ExitCode -ne 0) { Set-KzReg $Path $Name $Value $Type }
+    } finally {
+        Invoke-KzAction "Удаление копии reg.exe" { Remove-Item -LiteralPath $copy -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# Удаление значения тем же обходом UCPD (нужно для точного отката, если значения до применения не было)
+function Remove-KzRegViaCopiedRegExe {
+    param([string]$Path, [string]$Name)
+    Assert-KzWritable "$Path\$Name"
+    if (-not (Get-KzRegValue $Path $Name).Exists) { return }
+    Add-KzRegBackup $Path $Name
+    if ($script:KzMode -eq 'Test') { Remove-KzReg $Path $Name; return }
+    $loc = Get-KzRegLocation $Path
+    $copy = Join-Path $env:TEMP 'kz_reg.exe'
+    Invoke-KzAction "Копия reg.exe для обхода UCPD" { Copy-Item -LiteralPath "$env:SystemRoot\System32\reg.exe" -Destination $copy -Force }
+    try {
+        $r = Invoke-KzExternal $copy @('delete', $loc.Display, '/v', $Name, '/f')
+        if ($r.ExitCode -ne 0) { Remove-KzReg $Path $Name }
     } finally {
         Invoke-KzAction "Удаление копии reg.exe" { Remove-Item -LiteralPath $copy -Force -ErrorAction SilentlyContinue }
     }

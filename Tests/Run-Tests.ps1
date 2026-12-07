@@ -68,6 +68,9 @@ $dangerCmd = @(
     'Disable-MMAgent', 'Enable-MMAgent', 'Set-NetOffloadGlobalSetting', 'Set-NetAdapterAdvancedProperty', 'Disable-NetAdapterPowerManagement',
     'Enable-NetAdapter', 'Disable-NetAdapter', 'Restart-NetAdapter', 'Set-WinUserLanguageList', 'Checkpoint-Computer', 'Set-MpPreference',
     'Set-ProcessMitigation', 'Register-ScheduledTask', 'Unregister-ScheduledTask', 'Disable-ScheduledTask', 'Enable-ScheduledTask',
+    'Disable-NetAdapterBinding', 'Enable-NetAdapterBinding', 'Set-NetAdapterRss', 'New-NetQosPolicy', 'Remove-NetQosPolicy',
+    'Add-MpPreference', 'Remove-MpPreference', 'Disable-WindowsOptionalFeature', 'Enable-WindowsOptionalFeature', 'Disable-PnpDevice', 'Enable-PnpDevice',
+    'defrag', 'defrag.exe', 'rundll32', 'rundll32.exe', 'gpupdate', 'gpupdate.exe',
     'reg', 'reg.exe', 'sc', 'sc.exe', 'bcdedit', 'bcdedit.exe', 'powercfg', 'powercfg.exe', 'schtasks', 'schtasks.exe', 'netsh', 'netsh.exe',
     'fsutil', 'fsutil.exe', 'taskkill', 'taskkill.exe', 'manage-bde', 'manage-bde.exe', 'tzutil', 'tzutil.exe', 'w32tm', 'w32tm.exe',
     'net', 'net.exe', 'shutdown', 'shutdown.exe', 'pnputil', 'pnputil.exe', 'attrib', 'attrib.exe', 'cmd', 'cmd.exe', 'icacls', 'takeown'
@@ -230,14 +233,40 @@ if (-not $astOk) {
         Set-KzReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Test.App' 'Enabled' 1
         Set-KzReg 'HKCU:\Control Panel\NotifyIconSettings\123' 'IsPromoted' 0
         Set-KzReg 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' 'DirectXUserGlobalSettings' 'VRROptimizeEnable=0;' 'String'
+        # Wi-Fi адаптер Intel со списками вариантов драйвера (Ndi\Params\<имя>\enum)
+        Set-KzReg $wifiKey 'DriverDesc' 'Intel(R) Wi-Fi 6 AX200 Test' 'String'
+        Set-KzReg $wifiKey 'Characteristics' 0x84
+        Set-KzReg $wifiKey 'NetCfgInstanceId' '{00000000-0000-0000-0000-000000000002}' 'String'
+        $roam = "$wifiKey\Ndi\Params\RoamAggressiveness"
+        Set-KzReg $roam 'default' '2' 'String'
+        foreach ($i in 0..4) { Set-KzReg "$roam\enum" "$i" "$($i + 1). Уровень $i" 'String' }
+        $mimo = "$wifiKey\Ndi\Params\MIMOPowerSaveMode"
+        Set-KzReg $mimo 'default' '0' 'String'
+        Set-KzReg "$mimo\enum" '0' 'Auto SMPS' 'String'; Set-KzReg "$mimo\enum" '1' 'Static SMPS' 'String'; Set-KzReg "$mimo\enum" '3' 'No SMPS' 'String'
+        $bandKey = "$wifiKey\Ndi\Params\RoamingPreferredBandType"
+        Set-KzReg $bandKey 'default' '0' 'String'
+        Set-KzReg "$bandKey\enum" '0' '1. No Preference' 'String'; Set-KzReg "$bandKey\enum" '1' '2. Prefer 2.4GHz band' 'String'; Set-KzReg "$bandKey\enum" '2' '3. Prefer 5GHz band' 'String'
+        Set-KzReg $wifiKey 'RoamAggressiveness' '2' 'String'
+        # Видеокарта NVIDIA, интерфейс NetBIOS, программа под FTH, автологгеры, служба геолокации
+        Set-KzReg $gpuKey 'MatchingDeviceId' 'pci\ven_10de&dev_1f15' 'String'
+        Set-KzReg $gpuKey 'DriverDesc' 'NVIDIA GeForce Test' 'String'
+        Set-KzReg "$script:KzNetbtRoot\Tcpip_{00000000-0000-0000-0000-000000000001}" 'NetbiosOptions' 0
+        Set-KzReg "$script:KzFth\State" 'C:\Games\cs2.exe' 1
+        foreach ($l in @('LwtNetLog', 'WdiContextLog')) { Set-KzReg "$script:KzAutologgerRoot\$l" 'Start' 1 }
+        Set-KzReg 'HKLM:\SYSTEM\CurrentControlSet\Services\lfsvc' 'Start' 3
     }
+    $wifiKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002bE10318}\0002'
+    $gpuKey = "$script:KzGpuClass\0000"
 
     $tested = 0
     # Требуют настоящих файлов (Profile Inspector, скачанный Autoruns) — в песочнице не проверяются
     $skipIds = @('game.nvidia', 'tool.autoruns')
     foreach ($t in $script:KzTweaks) {
         if ($skipIds -contains $t.Id) { continue }
-        $choices =if ($t.Choices.Count -gt 0) { @($t.Choices | ForEach-Object { $_.Key }) } else { @($null) }
+        # Твик без вариантов прогоняется один раз с $null. Не через «$x = if (...) {} else { @($null) }»:
+        # такое присваивание даёт $null, и foreach по нему не выполняется ни разу (так было до 2.1.0).
+        $choices = @($null)
+        if ($t.Choices.Count -gt 0) { $choices = @($t.Choices | ForEach-Object { $_.Key }) }
         foreach ($ch in $choices) {
             Initialize-Seed $t
             $script:KzState = @{ Version = 1; Records = @{}; Flags = @{} }
@@ -264,7 +293,7 @@ if (-not $astOk) {
             Assert ($null -eq (Get-KzRecord $t.Id)) "запись удалена после отката: $label"
         }
     }
-    Assert ($tested -ge 45)"проверено вариантов применения: $tested"
+    Assert ($tested -ge 90) "проверено вариантов применения: $tested"
 
     # Откат без резервной копии — значения Windows по умолчанию
     foreach ($id in @('game.gamebar', 'ui.visual', 'game.win32prio', 'sec.uac')) {
@@ -306,6 +335,83 @@ if (-not $astOk) {
     Assert ($st.State -eq 'Partial') 'телеметрия: включённый автологгер даёт статус «частично»' "$($st.State)/$($st.Text)"
     [void](Invoke-KzRevert $t)
 
+    # Сеансы ETW: Start=0 только в существующих разделах
+    $t = Get-KzTweak 'priv.etw'
+    Initialize-Seed $t
+    $script:KzState = @{ Version = 1; Records = @{}; Flags = @{} }
+    [void](Invoke-KzApply $t)
+    Assert ([int](Get-KzRegData "$script:KzAutologgerRoot\LwtNetLog" 'Start' 1) -eq 0) 'ETW: LwtNetLog выключен'
+    Assert (-not (Test-KzRegKey "$script:KzAutologgerRoot\DiagLog")) 'ETW: отсутствующий раздел автологгера не создаётся'
+    Clear-KzStatusCache
+    Assert ((Get-KzStatus $t).State -eq 'Applied') 'ETW: статус «применено» по существующим разделам' "$((Get-KzStatus $t).Text)"
+    [void](Invoke-KzRevert $t)
+    Assert ([int](Get-KzRegData "$script:KzAutologgerRoot\LwtNetLog" 'Start' 0) -eq 1) 'ETW: после отката LwtNetLog снова включён'
+
+    # Wi-Fi: значения берутся из списков вариантов драйвера, проводная карта не затрагивается
+    Initialize-Seed (Get-KzTweak 'net.wifi')
+    $plan = @(Get-KzWifiPlan)
+    $pv = @{}
+    foreach ($p in $plan) { $pv[$p.Name] = $p.Value }
+    Assert ($pv['RoamAggressiveness'] -eq '0') 'Wi-Fi: минимальная агрессивность роуминга' "$($pv['RoamAggressiveness'])"
+    Assert ($pv['MIMOPowerSaveMode'] -eq '3') 'Wi-Fi: MIMO без SMPS' "$($pv['MIMOPowerSaveMode'])"
+    Assert ($pv['RoamingPreferredBandType'] -eq '2') 'Wi-Fi: предпочтение 5 ГГц' "$($pv['RoamingPreferredBandType'])"
+    Assert (@($plan | Where-Object { $_.Nic -notmatch 'Wi-Fi' }).Count -eq 0) 'Wi-Fi: проводная карта не затрагивается'
+
+    # FTH: список программ очищается, откат его возвращает
+    $t = Get-KzTweak 'game.fth'
+    Initialize-Seed $t
+    $script:KzState = @{ Version = 1; Records = @{}; Flags = @{} }
+    [void](Invoke-KzApply $t)
+    Assert (@(Get-KzFthPrograms).Count -eq 0) 'FTH: список программ очищен'
+    [void](Invoke-KzRevert $t)
+    Assert (@(Get-KzFthPrograms).Count -eq 1) 'FTH: после отката список возвращён'
+
+    # Игровой сеанс: в режиме Test применяется и сразу возвращается, флаг и RunOnce снимаются
+    $t = Get-KzTweak 'tool.session'
+    Initialize-Seed $t
+    $script:KzState = @{ Version = 1; Records = @{}; Flags = @{} }
+    $script:KzTestCalls.Clear()
+    $res = Invoke-KzApply $t 'max'
+    $calls = @($script:KzTestCalls)
+    Assert $res.Ok 'сеанс: запуск' $res.Message
+    Assert (@($calls | Where-Object { $_ -like '*IDLEDISABLE 1' }).Count -eq 1) 'сеанс: простой процессора выключался'
+    Assert (@($calls | Where-Object { $_ -like '*autoconfig enabled=no*' }).Count -eq 1 -and @($calls | Where-Object { $_ -like '*autoconfig enabled=yes*' }).Count -eq 1) 'сеанс: Wi-Fi выключен и возвращён'
+    Assert ($null -eq (Get-KzFlag 'GameSession')) 'сеанс: флаг снят после выхода из игры'
+    Assert (-not (Get-KzRegValue $script:KzRunOnce $script:KzSessionRunOnce).Exists) 'сеанс: запись RunOnce удалена'
+    $cmd = Get-KzSessionRestoreCommand @{ IdleOld = 0; Wifi = 'Беспроводная сеть' }
+    Assert ($cmd -like '*IDLEDISABLE 0*' -and $cmd -like '*interface="Беспроводная сеть"*') 'сеанс: команда возврата для RunOnce' $cmd
+    # Прерванный сеанс (окно закрыли посреди игры) возвращается при следующем запуске
+    $script:KzState.Flags['GameSession'] = @{ Services = @('WSearch'); Wifi = 'Wi-Fi Test'; IdleOld = 0 }
+    Set-KzReg $script:KzRunOnce $script:KzSessionRunOnce 'cmd.exe /c "x"' 'String'
+    $script:KzTestCalls.Clear()
+    Assert (Restore-KzGameSession) 'сеанс: прерванный сеанс восстанавливается'
+    $calls = @($script:KzTestCalls)
+    Assert (@($calls | Where-Object { $_ -like '*IDLEDISABLE 0' }).Count -eq 1 -and @($calls | Where-Object { $_ -like 'ACTION*служб*' }).Count -eq 1) 'сеанс: простой процессора и службы возвращены'
+    Assert (-not (Get-KzRegValue $script:KzRunOnce $script:KzSessionRunOnce).Exists -and $null -eq (Get-KzFlag 'GameSession')) 'сеанс: RunOnce и флаг сняты'
+
+    # cs2_video.txt во временной папке Steam: статус, исходные значения для отката, запись только через Invoke-KzAction
+    $steamTmp = Join-Path $dataDir 'Steam'
+    $cfgDir = Join-Path $steamTmp 'userdata\123\730\local\cfg'
+    [void](New-Item -ItemType Directory -Path $cfgDir -Force)
+    $vfile = Join-Path $cfgDir 'cs2_video.txt'
+    [System.IO.File]::WriteAllText($vfile, "`"video.cfg`"`n{`n`t`"Version`"`t`t`"17`"`n`t`"setting.fullscreen`"`t`t`"0`"`n`t`"setting.coop_fullscreen`"`t`t`"1`"`n`t`"setting.mat_vsync`"`t`t`"1`"`n}`n")
+    $sysSave = $script:KzSys
+    $script:KzSys = [pscustomobject]@{ IsWin11 = $true; Build = 26200; HasNvidia = $true; RamGB = 32; SafeMode = $false; SteamPath = $steamTmp; Cs2Path = (Join-Path $steamTmp 'cs2.exe'); CpuName = 'Test CPU'; LogicalCpus = 16; IsLaptop = $false; Gpus = @() }
+    $t = Get-KzTweak 'game.cs2.video'
+    Clear-KzStatusCache
+    Assert ((Get-KzStatus $t).State -eq 'Default') 'CS2 video: окно — статус «по умолчанию»' "$((Get-KzStatus $t).Text)"
+    $script:KzState = @{ Version = 1; Records = @{}; Flags = @{} }
+    $script:KzTestCalls.Clear()
+    $res = Invoke-KzApply $t
+    $old = (Get-KzRecord 'game.cs2.video').Data.Old[$vfile]
+    Assert ($res.Ok -and $old['setting.fullscreen'] -eq '0' -and $old['setting.r_low_latency'] -eq $script:KzAbsent) 'CS2 video: исходные значения сохранены, отсутствующий ключ помечен' $res.Message
+    Assert (@($script:KzTestCalls | Where-Object { $_ -like "ACTION CS2: *cs2_video.txt" }).Count -eq 1) 'CS2 video: файл записывается только через Invoke-KzAction'
+    [System.IO.File]::WriteAllText($vfile, "`"video.cfg`"`n{`n`t`"setting.fullscreen`"`t`t`"1`"`n`t`"setting.coop_fullscreen`"`t`t`"0`"`n`t`"setting.mat_vsync`"`t`t`"0`"`n`t`"setting.r_low_latency`"`t`t`"1`"`n}`n")
+    Clear-KzStatusCache
+    Assert ((Get-KzStatus $t).State -eq 'Applied') 'CS2 video: полный экран — статус «применено»' "$((Get-KzStatus $t).Text)"
+    $script:KzSys = $sysSave
+    Clear-KzStatusCache
+
     # Защита песочницы: запись вне неё невозможна
     $blocked = $false
     try { Assert-KzSandbox ([pscustomobject]@{ Hive = 'HKLM'; SubKey = 'SOFTWARE\X' }) 'HKLM:\SOFTWARE\X' } catch { $blocked = $true }
@@ -338,6 +444,40 @@ Assert (Set-KzVdfValue $nodes @('UserLocalConfigStore', 'system', 'EnableGameOve
 Assert (Set-KzVdfValue $nodes @('UserLocalConfigStore', 'streaming_v2', 'EnableStreaming') '0') 'VDF: создание раздела'
 $out = ConvertTo-KzVdf $nodes
 Assert ($out.Contains("`t`t`"EnableGameOverlay`"`t`t`"0`"") -and $out.Contains('"streaming_v2"') -and $out.Contains('-novid +fps_max 0')) 'VDF: прочие ключи сохранены'
+Assert (Remove-KzVdfValue $nodes @('UserLocalConfigStore', 'system', 'Path')) 'VDF: удаление значения'
+Assert ($null -eq (Get-KzVdfValue $nodes @('UserLocalConfigStore', 'system', 'Path')) -and (Get-KzVdfValue $nodes @('UserLocalConfigStore', 'system', 'EnableGameOverlay')) -eq '0') 'VDF: удалено только нужное значение'
+Assert (-not (Remove-KzVdfValue $nodes @('UserLocalConfigStore', 'nope', 'x'))) 'VDF: удаление несуществующего значения ничего не ломает'
+
+# ---------------------------------------------------------------------
+Section 'Схема питания (регрессия 2.0.0)'
+$pp = [System.IO.File]::ReadAllText((Join-Path $root 'Scripts\PowerPlan.ps1'), [System.Text.Encoding]::UTF8)
+$ppCode = (($pp -split "`r?`n") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+Assert ($ppCode -notmatch 'e73a048d-bf27-4f12-9731-8b2076e8891f') 'схема питания: батарея (критический заряд) не трогается'
+Assert ($ppCode -notmatch '4f971e89-eebd-4455-a8de-9e59040e7347') 'схема питания: кнопка питания и крышка не трогаются'
+Assert ($ppCode -notmatch 'c36f0eb4-2988-4a70-8eee-0884fc2c2433 50') 'схема питания: без объединения ввода-вывода 50 мс'
+Assert ($ppCode -notmatch '0e796bdb-100d-47d6-a2d5-f7d2daa51f51 0 20') 'схема питания: «Сбалансированная» не пишет 20 в «пароль при пробуждении»'
+Assert ($ppCode -match 'abfc2519-3608-4c2a-94ea-171b0ed546ab 0 1') 'схема питания: от батареи ноутбук может уснуть'
+
+# ---------------------------------------------------------------------
+Section 'Разбор данных диагностики'
+Assert ((Get-KzRamChannel 'P0 CHANNEL A DIMM 0') -eq 'A') 'память: канал из «P0 CHANNEL A»'
+Assert ((Get-KzRamChannel 'ChannelB-DIMM0') -eq 'B') 'память: канал из «ChannelB-DIMM0»'
+Assert ((Get-KzRamChannel 'DIMM_A2') -eq 'A') 'память: канал из «DIMM_A2»'
+Assert ($null -eq (Get-KzRamChannel 'BANK 0 DIMM 0')) 'память: неизвестная подпись — канал не определяется'
+$m = { param($x) [pscustomobject]@{ Slot = $x } }
+Assert (Test-KzRamSingleChannel @((& $m 'ChannelA-DIMM0'), (& $m 'ChannelA-DIMM1'))) 'память: две планки в канале A — одноканальный режим'
+Assert (-not (Test-KzRamSingleChannel @((& $m 'P0 CHANNEL A'), (& $m 'P0 CHANNEL B')))) 'память: каналы A и B — двухканальный режим'
+Assert (-not (Test-KzRamSingleChannel @((& $m 'BANK 0'), (& $m 'BANK 1')))) 'память: без подписи каналов предупреждения нет'
+Assert ((Test-KzIntegratedGpuName 'AMD Radeon(TM) Graphics') -and (Test-KzIntegratedGpuName 'Intel(R) UHD Graphics 770')) 'видео: встроенная графика распознаётся'
+Assert (-not (Test-KzIntegratedGpuName 'NVIDIA GeForce RTX 4070') -and -not (Test-KzIntegratedGpuName 'AMD Radeon RX 7800 XT') -and -not (Test-KzIntegratedGpuName 'Intel(R) Arc(TM) A770 Graphics')) 'видео: дискретные видеокарты не считаются встроенными'
+$w = ConvertFrom-KzWlanText "    Name                   : Wi-Fi`r`n    Channel                : 36`r`n    Signal                 : 82%"
+Assert ($w.Channel -eq 36 -and $w.Signal -eq 82 -and $w.Name -eq 'Wi-Fi') 'Wi-Fi: разбор английского вывода netsh'
+$w = ConvertFrom-KzWlanText "    Имя                    : Беспроводная сеть`n    Канал                  : 6`n    Сигнал                 : 55%"
+Assert ($w.Channel -eq 6 -and $w.Signal -eq 55 -and $w.Name -eq 'Беспроводная сеть') 'Wi-Fi: разбор русского вывода netsh'
+Assert (@(Get-KzCompatFlags '~ DISABLEDXMAXIMIZEDWINDOWEDMODE').Count -eq 0) 'совместимость: галочка «без оптимизации во весь экран» не считается проблемой'
+Assert ((@(Get-KzCompatFlags '~ RUNASADMIN WIN8RTM') -join ',') -eq 'RUNASADMIN,WIN8RTM') 'совместимость: прочие флаги находятся'
+$blob = [byte[]](0x41, 0, 0, 0, 0x28, 0, 0, 0, 0xFE, 0xFF, 2, 0, 0x00, 0xEE, 0x02, 0x00, 0, 0, 0, 0, 8, 0, 32, 0)
+Assert ((Get-KzAudioRate $blob) -eq 192000) 'звук: частота из формата устройства'
 
 # ---------------------------------------------------------------------
 Section 'Отрисовка экранов'
@@ -356,6 +496,10 @@ try {
     foreach ($t in $script:KzTweaks) { if (-not $t.Screen) { Show-KzTweak $t @('Главное меню', 'Тест') } }
     Show-KzInstallApps
     Show-KzDiagnostics
+    Show-KzInterrupts
+    $fake = @(0..7 | ForEach-Object { [pscustomobject]@{ Cpu = $_; Busy = 12.5; Dpc = $(if ($_ -eq 0) { 1.5 } else { 0.05 }); Isr = 0.02; DpcRate = 1234.5; IntRate = 23456.7 } })
+    Show-KzInterrupts -Data $fake -Timer @(15.625, 0.5, 1.0)
+    Assert (@(Get-KzInterruptRows $fake | Where-Object { $_.Text -match 'Device Tweaker' }).Count -eq 1) 'замер DPC: перегруженное ядро замечено'
     Show-KzRollback
     Show-KzLog
 } catch { $renderOk = $false; Write-Host "  $($_.Exception.Message) $($_.ScriptStackTrace)" -ForegroundColor Red }
