@@ -21,7 +21,9 @@ winreg = "0.56"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_System_Power",
     "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
 ] }
 
 [profile.release]
