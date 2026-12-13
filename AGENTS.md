@@ -8,6 +8,7 @@
 - **Безопасно запускать:**
   - `Tests\Run-Tests.ps1` — режим Test, реестр перенаправлен в песочницу `HKCU\Software\KazumaOptimizer.Test`, которая удаляется в конце;
   - `Core\Main.ps1 -Preview` — режим ReadOnly: любые записи бросают исключение, разрешены только команды чтения из `$script:KzReadOnlyAllow`;
+  - `Scripts\NetCheck.ps1` — только пинги и чтение, пишет историю и путь в `%LOCALAPPDATA%\KazumaOptimizer` (`netcheck.csv`, `netpath.json`);
   - `Tools\Fix-Encoding.ps1` — меняет только файлы проекта.
 - Приоритет проекта — минимальные задержки и максимум FPS в CS2. Твики, снижающие защиту, допустимы, но обязаны иметь тег `'Защита'` и честное описание цены. Необратимые действия — тег `'Необратимо'` и `NoRevert`.
 - Не добавляй загрузку или выполнение удалённого кода (`irm … | iex`) и не отключай проверку TLS (`curl -k`, `ServerCertificateValidationCallback`).
@@ -30,7 +31,7 @@ Core\Diagnostics.ps1    Диагностика (только чтение) и е
 Tweaks\Catalog.ps1      Разделы меню и общие помощники твиков
 Tweaks\*.ps1            Каталог твиков по разделам (порядок в файле = порядок в меню); Profiles.ps1 — профили
 Scripts\                Самостоятельные скрипты: Defender, WindowsUpdate, DriverUpdates, Services(+ServiceLists),
-                        RemoveApps, InstallApps, device_tweaker (+pci.ids, RWEVERYTHING), PowerPlan, nvidia_profile
+                        RemoveApps, InstallApps, device_tweaker (+pci.ids, RWEVERYTHING), PowerPlan, nvidia_profile, NetCheck, PlayCs2
 Tests\Run-Tests.ps1     Тесты
 Tools\Fix-Encoding.ps1  Нормализация кодировок
 ```
@@ -114,6 +115,11 @@ Add-KzTweak @{
 - `InstallApps.ps1 <N|all>` — список приложений `$apps` разбирается экраном `Show-KzInstallApps` регулярным выражением: формат записи `"N" = @("Имя", "URL", "файл", "")` не меняй. `curl` работает с `--ssl-no-revoke`, без `-k`.
 - `nvidia_profile.ps1 -NpiPath` — профиль LLC. Перед импортом ядро копирует `nvdrsdb*.bin` для отката.
 - `Services.ps1` (+ `ServiceLists.ps1`) — TUI служб. Использует ANSI: Main.ps1 включает VT и `HKCU\Console\VirtualTerminalLevel`.
+- `NetCheck.ps1 [-Seconds 60] [-Once]` — проверка потерь и пинга перед игрой (`tool.netcheck`). Работает и отдельно, без прав администратора. Точки Valve берутся из Steam Web API (`GetSDRConfig`), запасной список — в скрипте. Расчёты и выводы (`Get-NcStats`, `Get-NcRegion`, `Get-NcVerdict`, `Get-NcReport`) проверяются тестами: при загрузке через точку скрипт отдаёт только функции. Узел считается виновным, только если потери есть и дальше него: роутеры отвечают на пинг с низким приоритетом.
+  - Путь: `Get-NcRoutes` (параллельная трассировка по TTL), владельцы сетей — DNS Team Cymru с кешем в `netpath.json`, сравнение — `Compare-NcPaths` по одинаковым адресам назначения. Промолчавший узел — не смена пути. В `netpath.json` лежит внешний IP: в репозиторий и в текст для поддержки он не попадает, на экране скрыт наполовину.
+  - Путь пинга может отличаться от пути UDP-трафика игры внутри одной магистрали (балансировка). Путь самой игры показывает её команда `net_print_sdr_ping_times`.
+  - Выбор релея Valve (`net_option SDRClient_ForceRelayCluster`, бывшая `sdr`) не добавлен: в публичной версии включены `NetworkConfigLimits`, и команда, судя по строкам движка и отзывам, запрещена. Блокировать релеи брандмауэром — только после замера, что пути до них действительно разные.
+- `PlayCs2.ps1 [-CheckSeconds 20] [-NoLaunch] [-Restore]` — умный запуск CS2: проверка сети (функции из `NetCheck.ps1`), выбор `cl_net_buffer_ticks` (`Get-PcBuffer`: потери сейчас или в эти же часы за трое суток), запуск через Steam, посекундный «чёрный ящик» и отчёт (`Get-PcSummary`). Сервер сообщества берётся из журнала Steam (`logs\console_log.txt`, подключение по ссылке `steam://…+connect`) и раз в 3 секунды опрашивается запросом A2S_INFO: если он тормозит при чистой сети, виноват сервер. Обычные пинги для этого не годятся: хостинги ограничивают их частоту, и пять в секунду дают ложные 30 % потерь. Подключение из браузера серверов самой игры в журнал не попадает. Работает отдельно, без прав администратора. Исходные значения — `%LOCALAPPDATA%\KazumaOptimizer\play-cs2.json`, `-Restore` их возвращает. В `autoexec.cfg` добавляется одна строка с клавишей F9, чужие строки не трогаются.
 
 ### Игровой сеанс CS2 (`tool.session`, Tweaks\Gaming.ps1)
 
@@ -126,6 +132,13 @@ Add-KzTweak @{
    - через RunOnce при следующем входе в Windows.
 
 В режиме Test игра не запускается: сеанс сразу применяется и возвращается — это проверяют тесты.
+
+### Настройки CS2 (`game.cs2.video`, `game.cs2.hud`, Tweaks\Gaming.ps1)
+
+- Игра хранит архивируемые переменные в `userdata\<SteamID>\730\local\cfg\cs2_machine_convars.vcfg` и перезаписывает файл при выходе: менять только при закрытой CS2 (`Assert-KzCs2Closed`), точечно, через `Core\Vdf.ps1`. Не через `autoexec.cfg` — он при каждом запуске затирал бы то, что пользователь поменял в меню.
+- Список — `$script:KzCs2Convars`. Новую переменную добавляй, только если у неё есть флаг `archive` и нет `cheat`, `developmentonly`, `defensive`, `replicated` и `per_user` (последние лежат в другом файле). Флаги и значения по умолчанию текущей версии: `DumpSource2/convars.txt` в репозитории SteamDatabase/GameTracking-CS2.
+- К имени может быть дописана версия (`cl_teamid_overhead_mode$2`) — ищи через `Get-KzCs2ConvarPath`.
+- Разрешение, графику, Reflex, прицел, звук и клавиши `game.cs2.hud` не трогает: их пользователь выбирает сам.
 
 ## 6. Кодировки (CRITICAL)
 
@@ -148,12 +161,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Core\Main.ps1 -Preview -NoCo
 - кодировки и синтаксис PowerShell 5.1;
 - AST-правило из раздела 3;
 - валидность каталога и профилей;
-- применение и откат каждого варианта каждого твика с перечитыванием `state.json` (сейчас 97 вариантов; порог в тесте — 90);
+- применение и откат каждого варианта каждого твика с перечитыванием `state.json` (сейчас 100 вариантов; порог в тесте — 90);
 - откат без резервной копии;
 - блокировку записи в режимах ReadOnly и Test;
-- отдельные сценарии: автологгеры телеметрии и ETW, Wi-Fi по спискам драйвера, FTH, игровой сеанс и восстановление прерванного, `cs2_video.txt`;
+- отдельные сценарии: автологгеры телеметрии и ETW, Wi-Fi по спискам драйвера, FTH, игровой сеанс и восстановление прерванного, `cs2_video.txt`, `cs2_machine_convars.vcfg` (варианты, смена варианта, откат байт в байт);
 - регрессию схемы питания (батарея, кнопки, объединение ввода-вывода);
 - разбор данных диагностики (каналы памяти, встроенная графика, netsh, флаги совместимости, формат звука);
+- выводы проверки интернета (`NetCheck.ps1`), выбор сглаживания и отчёт умного запуска (`PlayCs2.ps1`);
 - hosts и VDF;
 - отрисовку всех экранов (включая замер DPC с тестовыми данными) и ширину строк.
 
@@ -190,6 +204,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Core\Main.ps1 -Preview -NoCo
 - RSS сетевой карты (`*RssBaseProcNumber`) отдельным пунктом — это уже делает Device Tweaker для NDIS-карт; диагностика подсказывает.
 - Отключение программных перечислителей в Диспетчере устройств (Composite Bus, UMBus, NDIS Virtual и т. п.) — у них нет прерываний, выигрыша нет, а ломается монтирование ISO и VPN.
 - Auto HDR / VRR в `DirectXUserGlobalSettings` отдельным пунктом — эту строку уже меняет `game.fse` (см. правило «одно значение — один твик»).
+- Правка файлов CS2 (`gameinfo.gi`, DLL, VPK, карты) — они перечислены в `game\bin\win64\csgo.signatures` и `vpk.signatures`; с изменёнными файлами игра не пускает на серверы с VAC. Видео меню (`panorama\videos\*.webm`) в подписях нет, но на FPS в матче они не влияют.
+- Размытие, прозрачность и анимации меню CS2 (`panorama_disable_blur`, `panorama_allow_transitions`, `panorama_transition_time_factor`) — переменные есть, но с флагами `developmentonly hidden defensive`: движок их не меняет («missing required FCVAR flag»). Сами стили лежат в `pak01`, а он подписан. Проверено 13.12.2026 на версии 1.42.0.1: распакованные стили в `game\csgo\panorama\styles` игра не берёт — архив главнее. Второй архив не подключить: движок закрывается с «Failed to load file (unexpected)» даже с `-insecure`. Остаётся только правка подписанных файлов, а это обход проверки целостности — не делать.
+  - Замер 13.12.2026 (Ryzen 5 4600H, RTX 2060, 1280×960, `timedemo` матча ботов, по 3 прогона; отдельная копия игры с `-insecure` и правкой `gameinfo.gi`): обычный режим 151,2 FPS; `panorama_disable_blur` + `panorama_disable_box_shadow` + быстрые переходы 150,9; интерфейс не рисуется вовсе (`r_drawpanorama 0`) 151,0. Разброс прогонов до 3 FPS, то есть выигрыша нет: узкое место — процессор. Набор Valve «Reduced Settings» из `perftest.cfg` дал 156,7 (+3,6 %), но персонажи и оружие стали чёрными.
+  - Методика для новых замеров: демка через `tv_record`, затем `+timedemoquit <демка>` — результат в `Source2BenchV2.csv` и `timedemo_profile.csv` (время по группам). Настройки изолировать переменной среды `USRLOCALCSGO`, иначе тест меняет `cs2_video.txt` пользователя.
+- Параметры запуска CS2: строк `-novid`, `-nojoy`, `-noreflex`, `-softparticlesdefaultoff`, `-limitvsconst` в файлах версии 1.42.0.1 нет, замеров пользы от `-high` и `-threads` тоже нет. `autoexec.cfg` игра исполняет сама, `+exec` не нужен.
+- `engine_low_latency_sleep_after_client_tick`, `vprof_lite_auto`, `enable_boneflex` — публичных замеров нет, гайды противоречат друг другу. Добавлять только с замером (`timedemo <демка>` пишет результат в `Source2BenchV2.csv`).
+- Замеры плавности 13.12.2026 (Ryzen 5 4600H, RTX 2060): за 10 минут матча ботов сброса частот нет (процессор 3,75 ГГц, видеокарта 66 °C), память не растёт. `engine_low_latency_sleep_after_client_tick 1` и привязка к физическим ядрам (`0x555`) прироста не дали. Потолок 144: в среднем 141 FPS, P99 кадра 8,6–8,9 мс; потолок 120 чуть ровнее (9,1–9,5 мс при норме 8,3), но кадров меньше.
+- `spec_replay_autostart` — не работает: `spec_replay_enable` в `gameinfo.gi` ограничена нулём. `violence_hblood` — кровь показывает попадания.
 - CFG для cs2.exe через Exploit Protection — без проверки с VAC и Faceit не включать.
 - `ApplicationPreLaunch` / `PageCombining` (MMAgent) — при отключённой SysMain из таблицы служб эффекта нет.
 - Экспериментальные ключи без публичных замеров: AFD `FastSendDatagramThreshold`, MMCSS-задача «Games» (только если cs2.exe регистрирует потоки в MMCSS), NVIDIA `RmGpsPsEnablePerCpuCoreDpc` и `RMLpwr*`, `NDIS TrackNblOwner`, `CoalescingTimerInterval`. Добавлять только с замером «до / после» (PresentMon, замер DPC).

@@ -94,6 +94,13 @@ Add-KzTweak @{
     )
 }
 
+Add-KzTweak @{
+    Id = 'ui.frequent'; Section = 'interface'; Impact = 'Низкое'; RestartExplorer = $true
+    Title = 'Проводник: только закреплённые папки в быстром доступе'
+    Description = 'Windows сама добавляет к закреплённым папкам те, что вы часто открываете, — в панели навигации и на «Главной» они идут вперемешку с закреплёнными. Твик снимает галочку «Показывать часто используемые папки» (Параметры папок → Конфиденциальность): остаются только папки, которые вы закрепили сами. Журнал не удаляется — после отката папки вернутся. FPS не меняется.'
+    Registry = @(KReg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer' 'ShowFrequent' 0)
+}
+
 $script:KzCtxMenuKey = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}'
 Add-KzTweak @{
     Id = 'ui.contextmenu'; Section = 'interface'; Impact = 'Низкое'; Requires = @('Win11'); RestartExplorer = $true

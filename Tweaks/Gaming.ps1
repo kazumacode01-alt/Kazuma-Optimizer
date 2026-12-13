@@ -268,7 +268,7 @@ function Save-KzCs2VideoDoc($Item) {
 
 function Assert-KzCs2Closed {
     if ($script:KzMode -ne 'Test' -and (Get-Process cs2 -ErrorAction SilentlyContinue)) {
-        throw 'CS2 запущена — закройте игру: при выходе она перезапишет cs2_video.txt.'
+        throw 'CS2 запущена — закройте игру: при выходе она перезапишет файлы настроек.'
     }
 }
 
@@ -322,6 +322,157 @@ Add-KzTweak @{
         if ($ok -eq $total) { New-KzStatus 'Applied' 'полный экран' }
         elseif ([string](Get-KzVdfValue $docs[0].Doc.Nodes @($docs[0].Root, 'setting.fullscreen')) -ne '1') { New-KzStatus 'Default' 'не полный экран' }
         else { New-KzStatus 'Partial' "частично ($ok/$total)" }
+    }
+}
+
+# ---------------------------------------------------------------------
+#  CS2: облегчённый интерфейс (userdata\<SteamID>\730\local\cfg\cs2_machine_convars.vcfg)
+#  Здесь игра сама хранит архивируемые переменные. Файл правится точечно, а не через autoexec.cfg:
+#  autoexec при каждом запуске затирал бы то, что пользователь поменял в меню игры.
+#  Set: clean — оба варианта, max — только «Максимум». Default — значение самой игры (версия 1.42.0.1).
+# ---------------------------------------------------------------------
+$script:KzCs2Convars = @(
+    @{ Name = 'cl_hud_radar_blur_background'; Value = 'false'; Default = 'true'; Set = 'clean' }                    # world-blur под радаром
+    @{ Name = 'cl_allow_animated_avatars'; Value = 'false'; Default = 'true'; Set = 'clean' }
+    @{ Name = 'r_drawtracers_firstperson'; Value = 'false'; Default = 'true'; Set = 'clean' }                       # трассы только своих пуль
+    @{ Name = 'cl_show_clan_in_death_notice'; Value = 'false'; Default = 'true'; Set = 'clean' }
+    @{ Name = 'r_show_build_info'; Value = 'false'; Default = 'true'; Set = 'clean' }                               # строка с версией игры
+    @{ Name = 'cl_teamcounter_playercount_instead_of_avatars'; Value = 'true'; Default = 'false'; Set = 'max' }
+    @{ Name = 'cl_hide_avatar_images'; Value = '1'; Default = '0'; Set = 'max' }                                    # 0 — все, 1 — никакие, 2 — только друзья
+    @{ Name = 'cl_disable_round_end_report'; Value = 'true'; Default = 'false'; Set = 'max' }
+    @{ Name = 'cl_itemimages_dynamically_generated'; Value = '0'; Default = '2'; Set = 'max' }                      # 2 — рендер в текстуру, 0 — с диска
+    @{ Name = 'cl_ragdoll_limit'; Value = '4'; Default = '20'; Set = 'max' }
+    @{ Name = 'cl_hud_radar_background_alpha'; Value = '1'; Default = '0.627'; Set = 'max' }                       # 1 — фон радара непрозрачный
+    @{ Name = 'cl_hud_radar_map_additive'; Value = 'false'; Default = 'true'; Set = 'max' }                         # карта радара не накладывается на фон
+    @{ Name = 'cl_obs_interp_enable'; Value = 'false'; Default = 'true'; Set = 'max' }                              # плавный перелёт камеры между игроками
+    @{ Name = 'cl_deathcampanel_position_dynamic'; Value = '0'; Default = '1'; Set = 'max' }                        # движение панели убийцы
+    @{ Name = 'eom_local_player_defeat_anim_enabled'; Value = 'false'; Default = 'true'; Set = 'max' }
+)
+
+function Get-KzCs2ConvarSet([string]$Choice) {
+    if (-not $Choice) { return @() }
+    return @($script:KzCs2Convars | Where-Object { $Choice -eq 'max' -or $_.Set -eq 'clean' })
+}
+
+function Get-KzCs2ConvarDocs {
+    $list = @()
+    foreach ($u in (Get-KzSteamUserDirs)) {
+        $doc = Read-KzVdfFile (Join-Path $u.FullName '730\local\cfg\cs2_machine_convars.vcfg')
+        if (-not $doc) { continue }
+        $node = Find-KzVdfNode $doc.Nodes @('config', 'convars')
+        if ($node -and $null -ne $node.Children) { $list += $doc }
+    }
+    return $list
+}
+
+# Путь к значению. Игра дописывает к имени версию настройки («cl_teamid_overhead_mode$2»), если Valve её сбрасывала
+function Get-KzCs2ConvarPath($Doc, [string]$Name) {
+    $re = '^(?i)' + [regex]::Escape($Name) + '(\$\d+)?$'
+    foreach ($n in (Find-KzVdfNode $Doc.Nodes @('config', 'convars')).Children) {
+        if ($n.Key -match $re) { return @('config', 'convars', $n.Key) }
+    }
+    return @('config', 'convars', $Name)
+}
+
+# Логические переменные игра пишет как true/false, но принимает и 1/0
+function Test-KzCs2ConvarEquals([string]$A, [string]$B) {
+    $norm = { param($x) switch ($x) { 'true' { '1' } 'false' { '0' } default { $x } } }
+    return ((& $norm $A) -eq (& $norm $B))
+}
+
+# Приводит файл к варианту. $Was — исходные значения (имя -> значение): пополняется для того, что меняется,
+# а переменные, которых в варианте нет, возвращаются из него. Пустой вариант — полный откат.
+function Update-KzCs2ConvarDoc($Doc, [string]$Choice, [hashtable]$Was) {
+    $set = @{}
+    foreach ($v in (Get-KzCs2ConvarSet $Choice)) { $set[$v.Name] = $v.Value }
+    $changed = $false
+    foreach ($v in $script:KzCs2Convars) {
+        $name = $v.Name
+        $path = Get-KzCs2ConvarPath $Doc $name
+        $cur = Get-KzVdfValue $Doc.Nodes $path
+        if ($set.ContainsKey($name)) {
+            if (-not $Was.ContainsKey($name)) { $Was[$name] = if ($null -eq $cur) { $script:KzAbsent } else { $cur } }
+            if ($null -eq $cur -or -not (Test-KzCs2ConvarEquals $cur $set[$name])) {
+                if (Set-KzVdfValue $Doc.Nodes $path $set[$name]) { $changed = $true }
+            }
+        } elseif ($Was.ContainsKey($name)) {
+            if ($Was[$name] -eq $script:KzAbsent) { if (Remove-KzVdfValue $Doc.Nodes $path) { $changed = $true } }
+            elseif (Set-KzVdfValue $Doc.Nodes $path ([string]$Was[$name])) { $changed = $true }
+            $Was.Remove($name)
+        }
+    }
+    return $changed
+}
+
+function Save-KzCs2ConvarDoc($Doc) {
+    $path = $Doc.Path
+    [void](Backup-KzFile $path)
+    $text = Get-KzVdfText $Doc
+    Invoke-KzAction "CS2: $path" { [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false))) }
+}
+
+function Get-KzCs2ConvarMatch($Docs, [string]$Choice) {
+    $ok = 0; $total = 0
+    foreach ($d in $Docs) {
+        foreach ($v in (Get-KzCs2ConvarSet $Choice)) {
+            $total++
+            $cur = Get-KzVdfValue $d.Nodes (Get-KzCs2ConvarPath $d $v.Name)
+            if ($null -ne $cur -and (Test-KzCs2ConvarEquals $cur $v.Value)) { $ok++ }
+        }
+    }
+    [pscustomobject]@{ Ok = $ok; Total = $total }
+}
+
+Add-KzTweak @{
+    Id = 'game.cs2.hud'; Section = 'game'; Impact = 'Низкое'; Requires = @('CS2')
+    Title = 'CS2: облегчённый интерфейс — без размытия и лишних элементов'
+    Description = 'Меняет настройки самой игры во всех профилях Steam — только те, что Valve разрешает менять игроку, поэтому для VAC и Faceit это обычные настройки. «Чистый»: радар без размытия фона (сейчас игра размывает мир под ним), статичные аватары, без трасс ваших пуль, тегов команд в истории убийств и строки с версией игры. «Максимум» убирает ещё аватары (вверху экрана — только число живых игроков, без имён), отчёт об уроне в конце раунда и рендер иконок предметов (обычные картинки вместо ваших наклеек), делает фон радара полностью непрозрачным и выключает плавный перелёт камеры между игроками после смерти, движение панели убийцы и анимацию поражения, а тел на карте остаётся не больше 4 вместо 20. Это про чистый экран, а не про FPS: в замере на Ryzen 5 4600H и RTX 2060 даже полностью отключённый интерфейс не прибавил кадров. Графика, прицел, звук и клавиши не трогаются. Размытие и прозрачность главного меню так не убрать: они зашиты в подписанные файлы игры. CS2 должна быть закрыта. Копия файла сохраняется в ProgramData\KazumaOptimizer\Backup.'
+    Note = {
+        $n = @(Get-KzCs2ConvarDocs).Count
+        if ($n -eq 0) { 'Файл cs2_machine_convars.vcfg не найден — запустите CS2 хотя бы один раз.' } else { "Найдено профилей с настройками CS2: $n." }
+    }
+    Choices = @(
+        @{ Key = 'clean'; Label = 'Чистый — без размытия, анимаций и лишних надписей'; Short = 'чистый'; Recommended = $true }
+        @{ Key = 'max'; Label = 'Максимум — ещё без аватаров, прозрачности радара, переходов, рендера иконок и лишних тел'; Short = 'максимум' }
+    )
+    Apply = {
+        param($Choice)
+        Assert-KzCs2Closed
+        $docs = @(Get-KzCs2ConvarDocs)
+        if ($docs.Count -eq 0) { throw 'Файл cs2_machine_convars.vcfg не найден — запустите CS2 хотя бы один раз.' }
+        Set-KzData 'Old' @{}
+        $old = $script:KzContext.Data.Old
+        foreach ($d in $docs) {
+            if (-not $old.ContainsKey($d.Path)) { $old[$d.Path] = @{} }
+            if (Update-KzCs2ConvarDoc $d $Choice $old[$d.Path]) { Save-KzCs2ConvarDoc $d }
+        }
+    }
+    Revert = {
+        param($Data)
+        Assert-KzCs2Closed
+        if (-not $Data -or -not $Data.Old) { return }
+        foreach ($d in (Get-KzCs2ConvarDocs)) {
+            $was = $Data.Old[$d.Path]
+            if ($was -and (Update-KzCs2ConvarDoc $d '' $was)) { Save-KzCs2ConvarDoc $d }
+        }
+    }
+    RevertDefault = {
+        Assert-KzCs2Closed
+        foreach ($d in (Get-KzCs2ConvarDocs)) {
+            $was = @{}
+            foreach ($v in $script:KzCs2Convars) { $was[$v.Name] = $v.Default }
+            if (Update-KzCs2ConvarDoc $d '' $was) { Save-KzCs2ConvarDoc $d }
+        }
+    }
+    Status = {
+        $docs = @(Get-KzCs2ConvarDocs)
+        if ($docs.Count -eq 0) { return (New-KzStatus 'NA' 'нет настроек CS2') }
+        $max = Get-KzCs2ConvarMatch $docs 'max'
+        if ($max.Ok -eq $max.Total) { return (New-KzStatus 'Applied' 'максимум' 'max') }
+        $clean = Get-KzCs2ConvarMatch $docs 'clean'
+        if ($clean.Ok -eq $clean.Total) { return (New-KzStatus 'Applied' 'чистый' 'clean') }
+        if ($max.Ok -eq 0) { return (New-KzStatus 'Default' 'по умолчанию') }
+        New-KzStatus 'Partial' "частично ($($clean.Ok)/$($clean.Total))"
     }
 }
 

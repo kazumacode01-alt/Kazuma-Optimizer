@@ -409,6 +409,50 @@ if (-not $astOk) {
     [System.IO.File]::WriteAllText($vfile, "`"video.cfg`"`n{`n`t`"setting.fullscreen`"`t`t`"1`"`n`t`"setting.coop_fullscreen`"`t`t`"0`"`n`t`"setting.mat_vsync`"`t`t`"0`"`n`t`"setting.r_low_latency`"`t`t`"1`"`n}`n")
     Clear-KzStatusCache
     Assert ((Get-KzStatus $t).State -eq 'Applied') 'CS2 video: полный экран — статус «применено»' "$((Get-KzStatus $t).Text)"
+
+    # CS2, облегчённый интерфейс: значения в вариантах, возврат при смене варианта, откат байт в байт, версии имён «$N»
+    $cfile = Join-Path $cfgDir 'cs2_machine_convars.vcfg'
+    $ctext = "`"config`"`n{`n`t`"convars`"`n`t{`n`t`t`"cl_allow_animated_avatars`"`t`t`"true`"`n`t`t`"cl_hud_radar_blur_background`"`t`t`"true`"`n`t`t`"cl_itemimages_dynamically_generated`"`t`t`"2`"`n`t`t`"cl_ragdoll_limit`$2`"`t`t`"15`"`n`t`t`"cl_show_clan_in_death_notice`"`t`t`"0`"`n`t`t`"r_fullscreen_gamma`"`t`t`"1.99`"`n`t`t`"ui_mainmenu_bkgnd_movie`$13`"`t`t`"de_cache`"`n`t}`n}`n"
+    [System.IO.File]::WriteAllText($cfile, $ctext)
+    $t = Get-KzTweak 'game.cs2.hud'
+    Clear-KzStatusCache
+    Assert ((Get-KzStatus $t).State -eq 'Partial') 'CS2 интерфейс: одно совпавшее значение — «частично»' "$((Get-KzStatus $t).Text)"
+    $doc = @(Get-KzCs2ConvarDocs)[0]
+    $was = @{}
+    $get = { param($n) Get-KzVdfValue $doc.Nodes @('config', 'convars', $n) }
+    Assert (Update-KzCs2ConvarDoc $doc 'max' $was) 'CS2 интерфейс: «Максимум» меняет файл'
+    Assert ((& $get 'cl_hud_radar_blur_background') -eq 'false' -and (& $get 'cl_ragdoll_limit$2') -eq '4' -and $null -eq (& $get 'cl_ragdoll_limit')) 'CS2 интерфейс: значение пишется в имя с версией, дубль не создаётся'
+    Assert ((& $get 'cl_hud_radar_background_alpha') -eq '1' -and (& $get 'cl_obs_interp_enable') -eq 'false') 'CS2 интерфейс: «Максимум» — непрозрачный радар, без плавных переходов'
+    Assert ((& $get 'cl_show_clan_in_death_notice') -eq '0') 'CS2 интерфейс: 0 и false — одно и то же, файл зря не меняется'
+    Assert ((& $get 'r_fullscreen_gamma') -eq '1.99' -and (& $get 'ui_mainmenu_bkgnd_movie$13') -eq 'de_cache') 'CS2 интерфейс: остальные настройки не тронуты'
+    Assert ((Get-KzCs2ConvarMatch @($doc) 'max').Ok -eq $script:KzCs2Convars.Count) 'CS2 интерфейс: все значения «Максимума» на месте'
+    Assert (-not (Update-KzCs2ConvarDoc $doc 'max' $was)) 'CS2 интерфейс: повторное применение ничего не меняет'
+    [void](Update-KzCs2ConvarDoc $doc 'clean' $was)
+    Assert ((& $get 'cl_ragdoll_limit$2') -eq '15' -and (& $get 'cl_itemimages_dynamically_generated') -eq '2' -and $null -eq (& $get 'cl_hide_avatar_images') -and (& $get 'cl_hud_radar_blur_background') -eq 'false') 'CS2 интерфейс: «Чистый» после «Максимума» возвращает лишнее к исходному'
+    [void](Update-KzCs2ConvarDoc $doc '' $was)
+    Assert ((Get-KzVdfText $doc) -ceq $ctext -and $was.Count -eq 0) 'CS2 интерфейс: откат возвращает файл байт в байт'
+    # Весь путь через ядро: копия, запись только через Invoke-KzAction, откат из state.json
+    foreach ($ch in @('clean', 'max')) {
+        $script:KzState = @{ Version = 1; Records = @{}; Flags = @{} }
+        $script:KzTestCalls.Clear()
+        [System.IO.File]::WriteAllText($cfile, $ctext)
+        $res = Invoke-KzApply $t $ch
+        Assert ($res.Ok -and @($script:KzTestCalls | Where-Object { $_ -like 'ACTION CS2: *cs2_machine_convars.vcfg' }).Count -eq 1 -and @($script:KzTestCalls | Where-Object { $_ -like 'ACTION Резервная копия*' }).Count -eq 1) "CS2 интерфейс/${ch}: копия и запись только через Invoke-KzAction" $res.Message
+        # В режиме Test файл не пишется — записываем результат сами, как это сделало бы ядро
+        $doc = @(Get-KzCs2ConvarDocs)[0]
+        [void](Update-KzCs2ConvarDoc $doc $ch @{})
+        [System.IO.File]::WriteAllText($cfile, (Get-KzVdfText $doc))
+        Clear-KzStatusCache
+        $st = Get-KzStatus $t
+        Assert ($st.State -eq 'Applied' -and $st.Choice -eq $ch) "CS2 интерфейс/${ch}: статус" "$($st.State)/$($st.Text)"
+        $script:KzState = Read-KzState
+        $was = (Get-KzRecord 'game.cs2.hud').Data.Old[$cfile]
+        $doc = @(Get-KzCs2ConvarDocs)[0]
+        [void](Update-KzCs2ConvarDoc $doc '' $was)
+        Assert ((Get-KzVdfText $doc) -ceq $ctext) "CS2 интерфейс/${ch}: исходные значения из state.json возвращают файл байт в байт"
+        $rv = Invoke-KzRevert $t
+        Assert ($rv.Ok -and $null -eq (Get-KzRecord 'game.cs2.hud')) "CS2 интерфейс/${ch}: откат" $rv.Message
+    }
     $script:KzSys = $sysSave
     Clear-KzStatusCache
 
@@ -478,6 +522,111 @@ Assert (@(Get-KzCompatFlags '~ DISABLEDXMAXIMIZEDWINDOWEDMODE').Count -eq 0) 'с
 Assert ((@(Get-KzCompatFlags '~ RUNASADMIN WIN8RTM') -join ',') -eq 'RUNASADMIN,WIN8RTM') 'совместимость: прочие флаги находятся'
 $blob = [byte[]](0x41, 0, 0, 0, 0x28, 0, 0, 0, 0xFE, 0xFF, 2, 0, 0x00, 0xEE, 0x02, 0x00, 0, 0, 0, 0, 8, 0, 32, 0)
 Assert ((Get-KzAudioRate $blob) -eq 192000) 'звук: частота из формата устройства'
+
+# ---------------------------------------------------------------------
+Section 'Проверка интернета (NetCheck)'
+. (Join-Path $root 'Scripts\NetCheck.ps1')
+# Ряд из $n ответов по $ms мс, из них $lost потеряно
+function New-NcSeries([int]$n, [int]$lost, [int]$ms) { [int[]](@(for ($i = 0; $i -lt $n; $i++) { if ($i -lt $lost) { -1 } else { $ms } })) }
+function New-NcCase($Router, $Isp, $Near, $Regions, [hashtable]$Extra = @{}) {
+    $d = [pscustomobject]@{ Router = $null; Isp = $null; Near = $null; Regions = @($Regions); Wifi = $false; WifiSignal = $null; DownMbps = 0.0; UpMbps = 0.0; GameRunning = $false }
+    if ($Router) { $d.Router = Get-NcStats $Router }; if ($Isp) { $d.Isp = Get-NcStats $Isp }; if ($Near) { $d.Near = Get-NcStats $Near }
+    foreach ($k in $Extra.Keys) { $d.$k = $Extra[$k] }
+    return $d
+}
+$s0 = New-NcSeries 100 0 1; $s3 = New-NcSeries 100 3 1; $s100 = New-NcSeries 100 100 0
+$clean = @((Get-NcRegion 'Стокгольм' @((New-NcSeries 100 0 70), (New-NcSeries 100 0 66))), (Get-NcRegion 'Варшава' @(, (New-NcSeries 100 0 86))))
+$lossy = @((Get-NcRegion 'Стокгольм' @((New-NcSeries 100 3 70), (New-NcSeries 100 2 66))), (Get-NcRegion 'Варшава' @(, (New-NcSeries 100 4 86))))
+$st = Get-NcStats ([int[]](-1, 10, 10, 10, 50))
+Assert ($st.Lost -eq 1 -and $st.Loss -eq 20 -and $st.Ping -eq 10) 'интернет: потери и медиана пинга'
+Assert ((Get-NcStats $s100).Loss -eq 100 -and $null -eq (Get-NcStats $s100).Ping) 'интернет: молчащий адрес — 100 % без пинга'
+Assert ($clean[0].Ping -eq 66 -and $clean[0].Sent -eq 200) 'интернет: регион из двух релеев, пинг по лучшему'
+Assert ((Get-NcRegion 'Дубай' @((New-NcSeries 100 49 216), (New-NcSeries 100 1 206))).Loss -eq 1) 'интернет: сбойный релей не портит регион'
+$v = Get-NcVerdict (New-NcCase $s0 $s0 $s0 $clean)
+Assert ($v.Level -eq 'good' -and $v.Buffer -eq 0 -and @($v.Advice).Count -eq 0) 'интернет: чисто — можно играть, без советов' "$($v.Level) $($v.Advice)"
+$v = Get-NcVerdict (New-NcCase $s0 $s0 $s3 $lossy)
+Assert ($v.Level -eq 'bad' -and $v.Cause -eq 'isp' -and $v.Buffer -eq 2) 'интернет: дома чисто, потери везде — провайдер' "$($v.Level)/$($v.Cause)/$($v.Buffer)"
+$rep = Get-NcReport (New-NcCase $s0 $s0 $s3 $lossy) $v (Get-Date) '100.64.0.1'
+Assert ($rep -match 'До роутера: потеряно 0 из 100' -and $rep -match '100\.64\.0\.1: потеряно 0 из 100' -and $rep -match 'Стокгольм: потеряно 5 из 200') 'интернет: текст для провайдера' $rep
+$v = Get-NcVerdict (New-NcCase $s3 $s3 $s3 $lossy @{ Wifi = $true; WifiSignal = 45 })
+Assert ($v.Cause -eq 'home' -and "$($v.Advice)" -match 'Wi-Fi \(сигнал 45 %\)') 'интернет: потери до роутера по Wi-Fi — дом' "$($v.Cause) $($v.Advice)"
+Assert ((Get-NcVerdict (New-NcCase $s0 $s3 $s3 $lossy)).Cause -eq 'line') 'интернет: потери до узла провайдера — линия'
+Assert ((Get-NcVerdict (New-NcCase $s3 $s0 $s0 $clean)).Level -eq 'good') 'интернет: роутер лениво отвечает на пинг, а дальше чисто — всё в порядке'
+$one = @($clean[0], $clean[1], (Get-NcRegion 'Вена' @(, (New-NcSeries 100 9 107))))
+$v = Get-NcVerdict (New-NcCase $s0 $s0 $s0 $one)
+Assert ($v.Cause -eq 'far' -and "$($v.Advice)" -match 'Хуже остальных: Вена') 'интернет: плох один регион — дальний путь, совет его не выбирать' "$($v.Cause) $($v.Advice)"
+$most = @($clean[0], (Get-NcRegion 'Варшава' @(, (New-NcSeries 100 5 86))), (Get-NcRegion 'Вена' @(, (New-NcSeries 100 4 107))))
+Assert ((Get-NcVerdict (New-NcCase $s0 $s0 $s0 $most)).Cause -eq 'isp') 'интернет: потери в большинстве регионов — провайдер, а не один дальний путь'
+$dead = @(Get-NcRegion 'Стокгольм' @(, $s100))
+Assert ((Get-NcVerdict (New-NcCase $s0 $s0 $s100 $dead)).Cause -eq 'offline') 'интернет: не отвечает ничего — связи нет'
+Assert ((Get-NcVerdict (New-NcCase $s0 $s0 $s0 $dead)).Cause -eq 'valve') 'интернет: молчит только Valve'
+Assert ((Get-NcVerdict (New-NcCase $s0 $s0 $s0 @())).Cause -eq 'valve' -and (Get-NcVerdict (New-NcCase $null $null $s100 @())).Cause -eq 'offline') 'интернет: список регионов пуст — без ошибок'
+Assert ("$((Get-NcVerdict (New-NcCase $s0 $s0 $s0 $clean @{ DownMbps = 60.0 })).Advice)" -match 'что-то качает') 'интернет: фоновая загрузка замечена'
+Assert ("$((Get-NcVerdict (New-NcCase $s0 $s0 $s0 $clean @{ DownMbps = 60.0; GameRunning = $true })).Advice)" -notmatch 'что-то качает') 'интернет: трафик самой игры — не загрузка'
+
+# Путь: сети, сравнение двух проверок, узел, с которого теряется
+Assert ((Test-NcPrivate '100.64.0.1') -and (Test-NcPrivate '10.0.0.1') -and (Test-NcPrivate '172.20.1.1') -and -not (Test-NcPrivate '100.128.0.1') -and -not (Test-NcPrivate '91.246.81.217')) 'путь: внутренние адреса, включая CGNAT'
+Assert ((Get-NcNetName '9198' 'KAZTELECOM-AS - JSC Kazakhtelecom, KZ') -eq 'Казахтелеком' -and (Get-NcNetName '64500' 'TEST-AS - Example Telecom, Ltd., RU') -eq 'Example Telecom, Ltd.' -and (Get-NcNetName '64500' '') -eq 'AS64500') 'путь: имена сетей'
+function New-NcHop([int]$Ttl, [string]$Address, [string]$Net, $Samples) { [pscustomobject]@{ Ttl = $Ttl; Address = $Address; Net = $Net; Ms = 1; Stats = $(if ($Samples) { Get-NcStats $Samples }) } }
+function New-NcPath([string]$Kind, [string]$Name, [string]$Dest, $Hops) { [pscustomobject]@{ Kind = $Kind; Name = $Name; Dest = $Dest; Hops = @($Hops); Chain = @(Get-NcChain $Hops) } }
+$viaTtc = New-NcPath 'valve' 'Стокгольм' '1.2.3.4' @((New-NcHop 1 '192.168.0.1' ''), (New-NcHop 2 '100.64.0.1' 'Провайдер'), (New-NcHop 3 '10.0.0.1' 'Провайдер'), (New-NcHop 4 '91.0.0.1' 'Транстелеком KZ'), (New-NcHop 5 '' ''), (New-NcHop 6 '87.0.0.1' 'RETN'), (New-NcHop 7 '1.2.3.4' 'Valve'))
+$viaTtc2 = New-NcPath 'valve' 'Стокгольм' '1.2.3.4' @((New-NcHop 2 '100.64.0.1' 'Провайдер'), (New-NcHop 4 '91.0.0.1' 'Транстелеком KZ'), (New-NcHop 6 '87.0.0.9' 'RETN'), (New-NcHop 7 '1.2.3.4' 'Valve'))
+$silent = New-NcPath 'valve' 'Стокгольм' '1.2.3.4' @((New-NcHop 2 '100.64.0.1' 'Провайдер'), (New-NcHop 6 '87.0.0.1' 'RETN'), (New-NcHop 7 '1.2.3.4' 'Valve'))
+$viaKt = New-NcPath 'valve' 'Стокгольм' '1.2.3.4' @((New-NcHop 2 '100.64.0.1' 'Провайдер'), (New-NcHop 4 '89.0.0.1' 'Казахтелеком'), (New-NcHop 6 '87.0.0.1' 'RETN'), (New-NcHop 7 '1.2.3.4' 'Valve'))
+$near = New-NcPath 'near' '1.1.1.1' '1.1.1.1' @((New-NcHop 2 '100.64.0.1' 'Провайдер'), (New-NcHop 4 '89.0.0.1' 'Казахтелеком'), (New-NcHop 5 '1.1.1.1' 'Cloudflare'))
+Assert ((@($viaTtc.Chain) -join '>') -eq 'Провайдер>Транстелеком KZ>RETN>Valve') 'путь: список сетей без повторов и молчащих узлов' "$($viaTtc.Chain)"
+Assert ((Compare-NcPaths $null @($viaTtc)).State -eq 'first' -and (Compare-NcPaths @($near) @($viaTtc)).State -eq 'first') 'путь: первая проверка — сравнить не с чем'
+$saved = (ConvertTo-Json ([ordered]@{ Paths = @($viaTtc) }) -Depth 6 | ConvertFrom-Json).Paths
+Assert ((Compare-NcPaths $saved @($viaTtc)).State -eq 'same') 'путь: тот же (прошлый прочитан из JSON)'
+Assert ((Compare-NcPaths $saved @($silent)).State -eq 'same') 'путь: промолчавший узел — не смена пути'
+Assert ((Compare-NcPaths $saved @($viaTtc2)).State -eq 'nodes') 'путь: другой узел той же сети'
+$cmp = Compare-NcPaths $saved @($viaKt)
+Assert ($cmp.State -eq 'networks' -and @($cmp.Changes).Count -eq 1 -and $cmp.Changes[0].Old[1] -eq 'Транстелеком KZ' -and $cmp.Changes[0].New[1] -eq 'Казахтелеком') 'путь: другая магистраль замечена'
+$l0 = New-NcSeries 150 0 1; $l9 = New-NcSeries 150 9 1
+$hops = @((New-NcHop 2 'a' 'Провайдер' $l0), (New-NcHop 3 'b' 'Провайдер' $l9), (New-NcHop 4 'c' 'Транстелеком KZ' $l0), (New-NcHop 5 'd' 'RETN' $l9), (New-NcHop 6 'e' 'RETN' (New-NcSeries 150 150 0)), (New-NcHop 7 'f' 'Valve' $l9))
+Assert ((Get-NcLossPoint $hops (Get-NcStats $l9)).Address -eq 'd') 'путь: виновный узел — с него потери до самого конца, лениво отвечающий узел пропущен' "$((Get-NcLossPoint $hops (Get-NcStats $l9)).Address)"
+Assert ($null -eq (Get-NcLossPoint $hops (Get-NcStats (New-NcSeries 150 1 1)))) 'путь: при единичных потерях узел не называется'
+$rep = Get-NcReport (New-NcCase $s0 $s0 $s3 $lossy) (Get-NcVerdict (New-NcCase $s0 $s0 $s3 $lossy)) (Get-Date) '100.64.0.1' @($viaTtc, $near)
+Assert ($rep -match 'направить трафик до AS32590 через Казахтелеком\?') 'путь: в тексте для провайдера — просьба о другом канале' $rep
+
+# ---------------------------------------------------------------------
+Section 'Умный запуск CS2 (PlayCs2)'
+. (Join-Path $root 'Scripts\PlayCs2.ps1')
+$now = [datetime]'2026-12-13 23:10'
+$hist = { param($time, $level) [pscustomobject]@{ Time = $time; Level = $level } }
+Assert ((Get-PcBuffer 0 1 @() $now).Ticks -eq 0) 'запуск: чистая сеть — без сглаживания'
+Assert ((Get-PcBuffer 1.2 1 @() $now).Ticks -eq 1 -and (Get-PcBuffer 4 1 @() $now).Ticks -eq 2 -and (Get-PcBuffer 0 45 @() $now).Ticks -eq 2) 'запуск: потери и скачки — 1 или 2 тика'
+Assert ((Get-PcBuffer 0 1 @((& $hist '2026-12-12 23:53' 'warn')) $now).Ticks -eq 1) 'запуск: вчера в это время сеть портилась — 1 тик заранее'
+Assert ((Get-PcBuffer 0 1 @((& $hist '2026-12-13 00:20' 'bad')) $now).Ticks -eq 1) 'запуск: сравнение времени через полночь'
+Assert ((Get-PcBuffer 0 1 @((& $hist '2026-12-12 15:00' 'bad'), (& $hist '2026-12-01 23:10' 'bad'), (& $hist '2026-12-12 23:10' 'good'), (& $hist 'мусор' 'bad')) $now).Ticks -eq 0) 'запуск: другое время, старая запись, хорошая проверка и мусор не учитываются'
+$mn = { param($time, $valve = 0, $router = 0, $isp = 0, $cpu = 125, $slow = $false, $free = 5000) [pscustomobject]@{ Time = $time; Router = $router; Isp = $isp; Valve = $valve; Cpu = $cpu; GpuTemp = 66; GpuSlow = $slow; FreeMb = $free } }
+$ok = @(& $mn '23:00'; & $mn '23:01'; & $mn '23:02' 1)
+Assert (@(Get-PcProblems $ok).Count -eq 0 -and "$(Get-PcSummary $ok)" -match 'в норме') 'чёрный ящик: ровный матч'
+$s = "$(Get-PcSummary @($ok + (& $mn '23:03' 5) + (& $mn '23:04' 3)))"
+Assert ($s -match 'потери у провайдера или дальше: 2 мин из 5, до 5 % — в 23:03, 23:04' -and $s -match 'дело только в сети') 'чёрный ящик: потери у провайдера' $s
+Assert ("$((Get-PcProblems @($ok + (& $mn '23:05' 5 5 5))).Why)" -match 'дома') 'чёрный ящик: потери дома'
+$s = "$(Get-PcSummary @($ok + (& $mn '23:06' 0 0 0 80) + (& $mn '23:07' 0 0 0 125 $true) + (& $mn '23:08' 0 0 0 125 $false 300)))"
+Assert ($s -match 'процессор сбросил' -and $s -match 'видеокарта сбросила' -and $s -match 'память' -and $s -notmatch 'только в сети') 'чёрный ящик: частоты, нагрев и память' $s
+Assert ("$(Get-PcSummary @())" -match 'слишком короткий') 'чёрный ящик: пустой матч без ошибок'
+# Сервер сообщества: адрес из журнала Steam, разбор ответа, «сервер тормозил» отдельно от «сеть теряла»
+$log = "[2026-12-13 00:11:07] ExecuteSteamURL: `"steam://rungameid/730//+connect%2081.163.20.85:28034`"`r`n[2026-12-13 11:44:28] ExecCommandLine: `"x`"`r`n[2026-12-13 11:44:28] ExecuteSteamURL: `"steam://rungameid/730//+connect%2046.174.54.206:28028`"`r`n[2026-12-13 11:50:00] ExecuteSteamURL: `"steam://open/friends`""
+$sv = Get-PcServerFromLog $log ([datetime]'2026-12-13 11:43:31')
+Assert ($sv.Address -eq '46.174.54.206' -and $sv.Port -eq 28028) 'сервер: последнее подключение из журнала Steam'
+Assert ($null -eq (Get-PcServerFromLog $log ([datetime]'2026-12-13 12:30:00'))) 'сервер: вчерашние и старые подключения не считаются'
+$a2s = [byte[]]((0xFF, 0xFF, 0xFF, 0xFF, 0x49, 17) + [Text.Encoding]::UTF8.GetBytes("DM #208$([char]27)[31m Тест") + 0 + [Text.Encoding]::ASCII.GetBytes('de_mirage') + 0 + [Text.Encoding]::ASCII.GetBytes('csgo') + 0 + [Text.Encoding]::ASCII.GetBytes('CS2') + (0, 0xDA, 2, 16, 64, 0))
+$inf = ConvertFrom-PcServerInfo $a2s
+Assert ($inf.Name -eq 'DM #208[31m Тест' -and $inf.Map -eq 'de_mirage' -and $inf.Players -eq 16) 'сервер: имя без управляющих символов, карта, игроки' "$($inf.Name)/$($inf.Map)/$($inf.Players)"
+Assert ($null -eq (ConvertFrom-PcServerInfo ([byte[]](1, 2, 3))) -and $null -eq (ConvertFrom-PcServerInfo ([byte[]]$a2s[0..20]))) 'сервер: мусор и обрезанный ответ не ломают разбор'
+$sm = { param($time, $loss = 0, $ms = 52, $valve = 0, $name = 'DM {208}') $m = & $mn $time $valve; $m | Add-Member ServerName $name; $m | Add-Member ServerLoss $loss; $m | Add-Member ServerMs $ms; $m }
+$s = "$(Get-PcSummary @((& $sm '23:00'), (& $sm '23:01'), (& $sm '23:02' 5), (& $sm '23:03' 0 95), (& $sm '23:04' 40)))"
+Assert ($s -match 'тормозил сам сервер DM \{208\}: 2 мин из 5 — в 23:03, 23:04' -and $s -match 'отвечал за 52 мс' -and $s -notmatch 'только в сети') 'сервер: задержка и молчание при чистой сети — виноват сервер' $s
+$s = "$(Get-PcSummary @((& $sm '23:00'), (& $sm '23:01'), (& $sm '23:02' 20 52 6)))"
+Assert ($s -match 'потери у провайдера' -and $s -notmatch 'тормозил') 'сервер: теряется везде — виновата сеть, а не сервер' $s
+
+$mine = "bind w +forward`r`necho привет"
+$with = Edit-PcAutoexec $mine $true
+Assert ($with.StartsWith($mine) -and $with.Contains($script:PcBindLine) -and (Edit-PcAutoexec $with $true) -ceq $with) 'autoexec: строка добавляется один раз, чужие строки целы'
+Assert ((Edit-PcAutoexec $with $false) -ceq ($mine + "`r`n") -and (Edit-PcAutoexec (Edit-PcAutoexec '' $true) $false) -eq '') 'autoexec: откат убирает только нашу строку'
 
 # ---------------------------------------------------------------------
 Section 'Отрисовка экранов'
