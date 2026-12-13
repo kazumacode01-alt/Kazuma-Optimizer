@@ -21,6 +21,11 @@ impl Sandbox {
         let dir = temp_dir();
         Self { e: Engine::new(Mode::Test, &dir).unwrap(), dir }
     }
+
+    /// Ядро для замены, когда настоящее отдают в другой поток.
+    pub fn e_only(&self) -> Engine {
+        Engine::new(Mode::Test, &self.dir).unwrap()
+    }
 }
 
 impl Drop for Sandbox {

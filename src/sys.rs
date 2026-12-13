@@ -77,8 +77,7 @@ impl Sys {
             release,
             build,
             revision: e.reg_u32(CV, "UBR").unwrap_or(0),
-            // SAFETY: функция без параметров, только проверяет токен процесса.
-            elevated: unsafe { IsUserAnAdmin() } != 0,
+            elevated: elevated(),
             safe_mode: e.key_exists(r"HKLM\SYSTEM\CurrentControlSet\Control\SafeBoot\Option"),
             cpu: cpu.split_whitespace().collect::<Vec<_>>().join(" "),
             threads: std::thread::available_parallelism().map_or(1, usize::from),
@@ -136,6 +135,12 @@ fn has_battery() -> bool {
     let ok = unsafe { GetSystemPowerStatus(&mut s) } != 0;
     // 128 — батареи нет, 255 — состояние неизвестно
     ok && s.BatteryFlag & 128 == 0
+}
+
+/// Есть ли у программы права администратора.
+pub fn elevated() -> bool {
+    // SAFETY: функция без параметров, только проверяет токен процесса.
+    unsafe { IsUserAnAdmin() != 0 }
 }
 
 /// Запущена ли программа с таким именем файла.

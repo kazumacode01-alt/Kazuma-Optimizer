@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod engine;
 pub mod smbios;
 pub mod sys;
+pub mod ui;
 pub mod vdf;
 
-pub use sys::process_running;
+pub use sys::{elevated, process_running};

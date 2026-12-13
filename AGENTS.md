@@ -215,3 +215,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Core\Main.ps1 -Preview -NoCo
 - CFG для cs2.exe через Exploit Protection — без проверки с VAC и Faceit не включать.
 - `ApplicationPreLaunch` / `PageCombining` (MMAgent) — при отключённой SysMain из таблицы служб эффекта нет.
 - Экспериментальные ключи без публичных замеров: AFD `FastSendDatagramThreshold`, MMCSS-задача «Games» (только если cs2.exe регистрирует потоки в MMCSS), NVIDIA `RmGpsPsEnablePerCpuCoreDpc` и `RMLpwr*`, `NDIS TrackNblOwner`, `CoalescingTimerInterval`. Добавлять только с замером «до / после» (PresentMon, замер DPC).
+
+## 11. Версия 3.0 на Rust (ветка `rust-3.0`, в работе)
+
+Разделы 1–10 описывают версию 2.x на PowerShell. Она остаётся в репозитории, пока не перенесено всё остальное.
+
+```
+src\engine\     Ядро: режимы Live / ReadOnly / Test, журнал, резервные копии, ВСЕ изменения системы
+src\catalog\    Твики: mod.rs — механизм «применить / статус / откат», остальные файлы — разделы
+src\ui\         Окно (egui): worker.rs — рабочий поток, владелец ядра; theme.rs — цвета, шрифты, элементы
+src\sys.rs       Сведения о системе, smbios.rs — память и BIOS, vdf.rs — точечная правка файлов Steam
+examples\screenshots.rs   Снимки экранов в режиме «только чтение»
+```
+
+- **Не запускай `KazumaOptimizer.exe` без `--preview` на машине разработчика**: с правами администратора он работает в режиме Live. Безопасны `cargo test`, `--preview` и пример `screenshots`.
+- Система меняется только методами `Engine`. Тест `only_the_engine_touches_the_system` ищет обходы.
+- `state.json` общий с 2.x: имена полей и формат значений не менять.
+- Одно значение реестра — один твик. Записи, зависящие от компьютера, собирает `dynamic`.
+- `every_variant_applies_and_reverts_exactly` применяет и откатывает каждый вариант и сверяет весь реестр песочницы. Новому твику нужны только исходные значения в `seeded()`.
+- Сборка идёт без Visual Studio, но `dlltool` нужен ассемблер `as.exe` из GNU binutils (пакет MSYS2 `mingw-w64-ucrt-x86_64-binutils`): его папка должна быть в `PATH`.
+- Проверка: `cargo test`, `cargo clippy --all-targets`, `cargo test -- --ignored --nocapture` (читает настоящую систему), `cargo run --example screenshots -- <папка>`.
+
+Не переносится: отключение Защитника (программа только показывает его состояние) и обход драйвера UCPD через копию `reg.exe`.
+
+Ещё не перенесено: разделы «Питание, память и устройства», «Сеть», «Защита и обновления», «Конфиденциальность и фон», «Интерфейс, время и язык», «Приложения и службы»; MMCSS, удаление Game Bar, Steam без оверлея и профиль NVIDIA; диагностика, проверка сети, игровой сеанс, умный запуск CS2; установщик и сборка релиза.

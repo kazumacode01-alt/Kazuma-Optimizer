@@ -10,6 +10,7 @@ pub mod state;
 pub mod system;
 pub mod value;
 
+pub(crate) use process::system_root;
 pub use process::{Output, READ_ONLY_COMMANDS};
 pub use registry::RegPath;
 pub use value::RegData;

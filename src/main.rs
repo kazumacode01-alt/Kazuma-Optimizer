@@ -1,12 +1,14 @@
-use eframe::egui;
+// В готовой программе консоль не нужна
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use kazuma::engine::{Engine, Mode};
+use kazuma::ui;
 
 fn main() -> eframe::Result {
-    // Проверка сборки и линковки: окно открывается только с ключом --window
-    if !std::env::args().any(|a| a == "--window") {
-        println!("Kazuma Optimizer {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-    eframe::run_ui_native("Kazuma Optimizer", eframe::NativeOptions::default(), |ui, _| {
-        egui::CentralPanel::default().show(ui, |ui| ui.label("Kazuma Optimizer"));
-    })
+    let preview = std::env::args().any(|a| a == "--preview");
+    // Без прав администратора почти ничего не изменить, поэтому программа работает в режиме просмотра
+    let mode = if preview || !kazuma::elevated() { Mode::ReadOnly } else { Mode::Live };
+    let engine = Engine::new(mode, Engine::default_data_dir()).or_else(|_| Engine::new(Mode::ReadOnly, Engine::default_data_dir()));
+    let engine = engine.map_err(|e| eframe::Error::AppCreation(e.into()))?;
+    eframe::run_native("Kazuma Optimizer", ui::options(), Box::new(|cc| Ok(Box::new(ui::App::new(&cc.egui_ctx, engine)))))
 }
