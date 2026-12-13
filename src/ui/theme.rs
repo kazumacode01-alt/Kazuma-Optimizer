@@ -17,6 +17,7 @@ pub const ACCENT: Color32 = Color32::from_rgb(255, 138, 61);
 pub const OK: Color32 = Color32::from_rgb(84, 199, 133);
 pub const WARN: Color32 = Color32::from_rgb(240, 190, 80);
 pub const BAD: Color32 = Color32::from_rgb(240, 105, 105);
+pub const INFO: Color32 = Color32::from_rgb(110, 165, 255);
 
 /// Значки из системного шрифта Windows (Segoe Fluent Icons или MDL2 Assets).
 pub mod icon {
@@ -29,6 +30,28 @@ pub mod icon {
     pub const WARNING: &str = "\u{E7BA}";
     pub const CHECK: &str = "\u{E73E}";
     pub const REBOOT: &str = "\u{E777}";
+    pub const BOLT: &str = "\u{E945}";
+    pub const POWER: &str = "\u{E7E8}";
+    pub const GLOBE: &str = "\u{E774}";
+    pub const SHIELD: &str = "\u{EA18}";
+    pub const LOCK: &str = "\u{E72E}";
+    pub const BRUSH: &str = "\u{E771}";
+    pub const APPS: &str = "\u{E71D}";
+    pub const HEALTH: &str = "\u{E95E}";
+    pub const WIFI: &str = "\u{E701}";
+    pub const PLAY: &str = "\u{E768}";
+    pub const GEAR: &str = "\u{E713}";
+    pub const CHIP: &str = "\u{E964}";
+    pub const SPEED: &str = "\u{EC4A}";
+    pub const DELETE: &str = "\u{E74D}";
+    pub const DOWNLOAD: &str = "\u{E896}";
+    pub const HISTORY: &str = "\u{E81C}";
+    pub const COPY: &str = "\u{E8C8}";
+    pub const FOLDER: &str = "\u{E838}";
+    pub const INFO: &str = "\u{E946}";
+    pub const ERROR: &str = "\u{EA39}";
+    pub const OPEN: &str = "\u{E8A7}";
+    pub const BACK: &str = "\u{E72B}";
 }
 
 pub fn semibold(size: f32) -> FontId {
@@ -95,6 +118,38 @@ pub fn install(ctx: &egui::Context) {
     });
 }
 
+/// Обычная кнопка той же высоты, что и главная.
+pub fn button(ui: &mut Ui, label: impl Into<String>, enabled: bool) -> Response {
+    ui.add_enabled(enabled, egui::Button::new(RichText::new(label).size(14.0)).min_size(vec2(0.0, 34.0)))
+}
+
+/// Кнопка со значком слева.
+pub fn icon_button(ui: &mut Ui, glyph: &str, label: &str, enabled: bool) -> Response {
+    let text = egui::text::LayoutJob::default();
+    let mut job = text;
+    job.append(glyph, 0.0, egui::TextFormat { font_id: icons(13.0), color: TEXT, valign: egui::Align::Center, ..Default::default() });
+    job.append(&format!("  {label}"), 0.0, egui::TextFormat { font_id: FontId::proportional(14.0), color: TEXT, valign: egui::Align::Center, ..Default::default() });
+    ui.add_enabled(enabled, egui::Button::new(job).min_size(vec2(0.0, 34.0)))
+}
+
+/// Подзаголовок в боковом меню.
+pub fn caption(ui: &mut Ui, label: &str) {
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.label(RichText::new(label.to_uppercase()).size(11.0).color(DIM.gamma_multiply(0.8)));
+    });
+    ui.add_space(2.0);
+}
+
+/// Полоса значения: доля от максимума и цвет.
+pub fn bar(ui: &mut Ui, part: f32, color: Color32, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 8.0), Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, LINE);
+    let w = (rect.width() * part.clamp(0.0, 1.0)).max(if part > 0.0 { 3.0 } else { 0.0 });
+    ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(w, rect.height())), 4.0, color);
+}
+
 /// Главная кнопка экрана.
 pub fn primary(ui: &mut Ui, label: impl Into<String>, enabled: bool) -> Response {
     let text = RichText::new(label).font(semibold(14.0)).color(Color32::from_rgb(30, 16, 6));
@@ -143,7 +198,7 @@ pub fn progress(ui: &mut Ui, part: f32) {
 
 /// Пункт бокового меню.
 pub fn nav(ui: &mut Ui, icon: &str, label: &str, count: &str, selected: bool) -> bool {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
     let p = ui.painter();
     if selected || r.hovered() || r.has_focus() {
@@ -151,8 +206,11 @@ pub fn nav(ui: &mut Ui, icon: &str, label: &str, count: &str, selected: bool) ->
     }
     let color = if selected { TEXT } else { DIM };
     let y = rect.center().y;
-    p.text(pos2(rect.left() + 22.0, y), Align2::CENTER_CENTER, icon, icons(16.0), if selected { ACCENT } else { DIM });
-    p.text(pos2(rect.left() + 42.0, y), Align2::LEFT_CENTER, label, if selected { semibold(14.0) } else { FontId::proportional(14.0) }, color);
+    if selected {
+        p.rect_filled(Rect::from_min_size(pos2(rect.left(), rect.top() + 9.0), vec2(3.0, rect.height() - 18.0)), 2.0, ACCENT);
+    }
+    p.text(pos2(rect.left() + 22.0, y), Align2::CENTER_CENTER, icon, icons(15.0), if selected { ACCENT } else { DIM });
+    p.text(pos2(rect.left() + 42.0, y), Align2::LEFT_CENTER, label, if selected { semibold(13.5) } else { FontId::proportional(13.5) }, color);
     p.text(pos2(rect.right() - 12.0, y), Align2::RIGHT_CENTER, count, FontId::proportional(12.0), DIM);
     r.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }

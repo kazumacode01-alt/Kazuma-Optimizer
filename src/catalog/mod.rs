@@ -3,24 +3,59 @@
 //! Твик описывается данными: записи реестра, варианты и, если нужно, функции. Записи, которые зависят
 //! от компьютера (параметры сетевой карты, имеющиеся разделы), собирает `dynamic` при каждом обращении.
 
+mod apps;
 mod cs2;
 mod game;
+mod interface;
+mod network;
+mod privacy;
+pub mod profiles;
+mod security;
+mod system;
 
 use crate::engine::state::Record;
 use crate::engine::{Engine, Level, RegData, Res};
 use crate::sys::Sys;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub use apps::{programs_dir as apps_dir, programs_dir_live as apps_dir_live};
+pub use game::{fth_programs, npi_path};
+pub use util::ps_list as ps_quote;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Section {
     Game,
+    System,
+    Network,
+    Security,
+    Privacy,
+    Interface,
+    Apps,
 }
 
 impl Section {
-    pub const ALL: [Self; 1] = [Self::Game];
+    pub const ALL: [Self; 7] = [Self::Game, Self::System, Self::Network, Self::Security, Self::Privacy, Self::Interface, Self::Apps];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Game => "Игра и задержки",
+            Self::System => "Питание и устройства",
+            Self::Network => "Сеть",
+            Self::Security => "Защита и обновления",
+            Self::Privacy => "Фон и телеметрия",
+            Self::Interface => "Интерфейс Windows",
+            Self::Apps => "Приложения и службы",
+        }
+    }
+
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Self::Game => "Полный экран, Game Bar, HAGS, планировщик, таймер, мышь, настройки CS2, драйвер NVIDIA и Steam",
+            Self::System => "Схема питания, энергосбережение устройств, прерывания и MSI, память и файл подкачки",
+            Self::Network => "Сетевая карта без энергосбережения, сетевой стек, Wi-Fi и проверка интернета перед игрой",
+            Self::Security => "VBS и HVCI, Spectre, UAC, SmartScreen, обновления Windows и драйверов. FPS ценой защиты",
+            Self::Privacy => "Телеметрия, трассировка, Copilot и Recall, реклама, фоновые приложения и уведомления",
+            Self::Interface => "Визуальные эффекты, отклик меню и клавиатуры, панель задач, Проводник, время и языки",
+            Self::Apps => "Службы Windows, удаление встроенных приложений, скачивание программ и автозагрузка",
         }
     }
 }
@@ -32,6 +67,28 @@ pub enum Impact {
     High,
 }
 
+/// Инструменты со своей страницей.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tool {
+    Devices,
+    Interrupts,
+    NetCheck,
+    Play,
+    Services,
+    RemoveApps,
+    Downloads,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Переключатель с откатом.
+    Tweak,
+    /// Разовое действие: кнопка, без отката.
+    Action,
+    /// Открывает страницу инструмента.
+    Page(Tool),
+}
+
 /// Что нужно твику, чтобы он имел смысл на этом компьютере.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
@@ -40,6 +97,8 @@ pub enum Need {
     Steam,
     Cs2,
     Ram16,
+    SafeMode,
+    NotSafeMode,
 }
 
 impl Need {
@@ -51,6 +110,8 @@ impl Need {
             Self::Steam => (s.steam.is_some(), "Steam не найден"),
             Self::Cs2 => (s.cs2.is_some(), "CS2 не найдена"),
             Self::Ram16 => (s.ram_gb >= 15, "нужно 16 ГБ памяти или больше"),
+            Self::SafeMode => (s.safe_mode, "только в Безопасном режиме"),
+            Self::NotSafeMode => (!s.safe_mode, "не в Безопасном режиме"),
         };
         (!ok).then_some(why)
     }
@@ -71,6 +132,11 @@ pub fn reg(path: impl Into<String>, name: impl Into<String>, value: impl Into<Re
 
 pub fn unset(path: impl Into<String>, name: impl Into<String>) -> Entry {
     Entry { path: path.into(), name: name.into(), value: None, default: None }
+}
+
+/// Строковое значение (REG_SZ).
+pub fn text(path: impl Into<String>, name: impl Into<String>, value: &str) -> Entry {
+    reg(path, name, RegData::Sz(value.into()))
 }
 
 impl Entry {
@@ -99,8 +165,10 @@ type ApplyFn = fn(&mut Engine, &Sys, Option<&str>) -> Res;
 type RevertFn = fn(&mut Engine, &Sys, &Record) -> Res;
 type DefaultFn = fn(&mut Engine, &Sys) -> Res;
 type StatusFn = fn(&Engine, &Sys) -> Status;
-type EntriesFn = fn(&Engine, &Sys) -> Vec<Entry>;
+type EntriesFn = fn(&Engine, &Sys, Option<&str>) -> Vec<Entry>;
 type NoteFn = fn(&Engine, &Sys) -> Option<String>;
+/// Снять чужую блокировку (версии 2.x) перед откатом. `true` — откат на этом закончен.
+type UnlockFn = fn(&mut Engine, &Sys) -> Res<bool>;
 
 #[derive(Clone, Debug, Default)]
 pub struct Choice {
@@ -109,12 +177,41 @@ pub struct Choice {
     pub short: &'static str,
     pub recommended: bool,
     pub entries: Vec<Entry>,
+    /// Вариант доступен не всегда (Безопасный режим).
+    pub needs: &'static [Need],
+}
+
+/// Вариант твика: `ch("on", "Включить", "вкл").rec().with(записи)`.
+pub fn ch(key: &'static str, label: &'static str, short: &'static str) -> Choice {
+    Choice { key, label, short, ..Choice::default() }
+}
+
+impl Choice {
+    pub fn rec(mut self) -> Self {
+        self.recommended = true;
+        self
+    }
+
+    pub fn with(mut self, entries: Vec<Entry>) -> Self {
+        self.entries = entries;
+        self
+    }
+
+    pub fn only(mut self, needs: &'static [Need]) -> Self {
+        self.needs = needs;
+        self
+    }
+
+    pub fn available(&self, s: &Sys) -> bool {
+        self.needs.iter().all(|n| n.missing(s).is_none())
+    }
 }
 
 #[derive(Clone)]
 pub struct Tweak {
     pub id: &'static str,
     pub section: Section,
+    pub kind: Kind,
     pub title: &'static str,
     /// Одна строка для списка: что изменится для человека.
     pub summary: &'static str,
@@ -123,6 +220,8 @@ pub struct Tweak {
     pub impact: Impact,
     /// Снижает защиту системы.
     pub lowers_security: bool,
+    /// Вернуть нельзя (удаление приложений).
+    pub irreversible: bool,
     pub needs: &'static [Need],
     pub reboot: bool,
     pub restart_explorer: bool,
@@ -138,6 +237,7 @@ pub struct Tweak {
     pub revert_default: Option<DefaultFn>,
     pub status: Option<StatusFn>,
     pub note: Option<NoteFn>,
+    pub unlock: Option<UnlockFn>,
 }
 
 impl Tweak {
@@ -145,11 +245,13 @@ impl Tweak {
         Self {
             id,
             section,
+            kind: Kind::Tweak,
             title,
             summary: "",
             details: "",
             impact: Impact::Low,
             lowers_security: false,
+            irreversible: false,
             needs: &[],
             reboot: false,
             restart_explorer: false,
@@ -162,6 +264,7 @@ impl Tweak {
             revert_default: None,
             status: None,
             note: None,
+            unlock: None,
         }
     }
 
@@ -174,19 +277,33 @@ impl Tweak {
         self.choices.iter().find(|c| c.recommended).map(|c| c.key)
     }
 
+    /// Рекомендованный вариант из доступных на этом компьютере.
+    pub fn recommended_for(&self, s: &Sys) -> Option<&'static str> {
+        self.choices.iter().find(|c| c.recommended && c.available(s)).map(|c| c.key).or_else(|| self.recommended())
+    }
+
     pub fn unavailable(&self, s: &Sys) -> Option<&'static str> {
         self.needs.iter().find_map(|n| n.missing(s))
+    }
+
+    pub fn is_tweak(&self) -> bool {
+        self.kind == Kind::Tweak
     }
 
     /// Все записи реестра, которые изменит твик с этим вариантом.
     pub fn all_entries(&self, e: &Engine, s: &Sys, choice: Option<&str>) -> Vec<Entry> {
         let chosen = choice.and_then(|k| self.choice(k)).map_or(&[][..], |c| &c.entries);
-        let dynamic = self.dynamic.map(|f| f(e, s)).unwrap_or_default();
+        let dynamic = self.dynamic.map(|f| f(e, s, choice)).unwrap_or_default();
         self.entries.iter().chain(chosen).cloned().chain(dynamic).collect()
     }
 
     pub fn can_revert(&self, e: &Engine) -> bool {
-        e.record(self.id).is_some() || self.default_choice.is_some() || self.revert_default.is_some() || !self.entries.is_empty() || self.dynamic.is_some()
+        e.record(self.id).is_some()
+            || self.is_tweak()
+                && (self.default_choice.is_some()
+                    || self.revert_default.is_some()
+                    || !self.entries.is_empty()
+                    || self.dynamic.is_some())
     }
 }
 
@@ -196,6 +313,8 @@ pub enum State {
     Partial,
     Default,
     Unavailable,
+    /// Действие или инструмент: включённым не бывает.
+    Info,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,6 +349,14 @@ impl Status {
         let telling: Vec<_> = entries.iter().filter(|x| x.value != x.default).collect();
         Self::ratio(telling.iter().filter(|x| x.is_set(e)).count(), telling.len())
     }
+
+    /// Состояние по записи о применении: для твиков, чьё действие не прочитать быстро.
+    fn by_record(e: &Engine, id: &str, on: &str) -> Self {
+        match e.record(id) {
+            Some(_) => Self::new(State::Applied, on),
+            None => Self::new(State::Default, "по умолчанию"),
+        }
+    }
 }
 
 pub fn status(t: &Tweak, e: &Engine, s: &Sys) -> Status {
@@ -239,10 +366,16 @@ pub fn status(t: &Tweak, e: &Engine, s: &Sys) -> Status {
     if let Some(f) = t.status {
         return f(e, s);
     }
+    if !t.is_tweak() {
+        return Status::new(State::Info, if matches!(t.kind, Kind::Page(_)) { "инструмент" } else { "действие" });
+    }
     if t.choices.is_empty() {
         return Status::of_entries(e, &t.all_entries(e, s, None));
     }
-    let active = t.choices.iter().find(|c| !c.entries.is_empty() && c.entries.iter().all(|x| x.is_set(e)));
+    let active = t.choices.iter().find(|c| {
+        let entries = t.all_entries(e, s, Some(c.key));
+        !entries.is_empty() && entries.iter().all(|x| x.is_set(e))
+    });
     match active {
         Some(c) if Some(c.key) == t.default_choice => Status::new(State::Default, c.short).with(c.key),
         Some(c) => Status::new(State::Applied, c.short).with(c.key),
@@ -257,36 +390,57 @@ pub fn apply(t: &Tweak, choice: Option<&str>, e: &mut Engine, s: &Sys) -> Res {
     if t.choices.is_empty() != choice.is_none() || choice.is_some_and(|k| t.choice(k).is_none()) {
         return Err(format!("Неизвестный вариант: {}", choice.unwrap_or("не выбран")));
     }
-    e.log(Level::Info, format!("=== Применение: {} {}", t.title, choice.unwrap_or_default()));
+    if let Some(why) = choice.and_then(|k| t.choice(k)).and_then(|c| c.needs.iter().find_map(|n| n.missing(s))) {
+        return Err(format!("Недоступно: {why}"));
+    }
+    let what = choice.and_then(|k| t.choice(k)).map(|c| format!(" — {}", c.label)).unwrap_or_default();
+    e.log(Level::Info, format!("=== Применение: {}{what}", t.title));
     let entries = t.all_entries(e, s, choice);
     e.begin(t.id, t.title);
     let mut result = entries.iter().try_for_each(|x| x.write(e, &x.value));
     if let (Ok(()), Some(f)) = (&result, t.apply) {
         result = f(e, s, choice);
     }
-    let saved = e.finish(choice, result.is_ok(), true);
-    done(t, e, result.and(saved), "Применено")
+    // Действия не оставляют записи: возвращать в них нечего
+    let saved = e.finish(choice, result.is_ok(), t.is_tweak());
+    done(t, e, result.and(saved), if t.is_tweak() { "Применено" } else { "Выполнено" })
 }
 
 pub fn revert(t: &Tweak, e: &mut Engine, s: &Sys) -> Res {
+    // Инструменты (службы, устройства, запуск CS2) возвращаются по своей записи
+    if !t.is_tweak() && e.record(t.id).is_none() {
+        return Err("Это действие нельзя отменить".into());
+    }
     e.log(Level::Info, format!("=== Откат: {}", t.title));
     let result = if e.record(t.id).is_some() {
         e.restore(t.id, |e, rec| t.revert.map_or(Ok(()), |f| f(e, s, rec)))
     } else {
-        // Исходные значения не сохранялись: твик применяли вручную
-        let mut entries = t.all_entries(e, s, t.default_choice);
-        // Значения других вариантов, о которых вариант по умолчанию не знает, тоже убираются
-        for x in t.choices.iter().flat_map(|c| &c.entries) {
-            if entries.iter().all(|y| (&y.path, &y.name) != (&x.path, &x.name)) {
-                entries.push(x.clone());
-            }
-        }
-        // У варианта по умолчанию его значения и есть значения Windows
-        let own = |x: &Entry| t.default_choice.and_then(|k| t.choice(k)).is_some_and(|c| c.entries.contains(x));
-        let written = entries.iter().try_for_each(|x| if own(x) { x.write(e, &x.value) } else { x.write(e, &x.default) });
-        written.and_then(|()| t.revert_default.map_or(Ok(()), |f| f(e, s)))
+        revert_without_backup(t, e, s)
     };
     done(t, e, result, "Откат выполнен")
+}
+
+/// Исходные значения не сохранялись: твик применяли вручную или другой программой.
+fn revert_without_backup(t: &Tweak, e: &mut Engine, s: &Sys) -> Res {
+    // Чужую блокировку снимает её же скрипт: он сам возвращает значения Windows
+    if let Some(f) = t.unlock
+        && f(e, s)?
+    {
+        return Ok(());
+    }
+    let mut entries = t.all_entries(e, s, t.default_choice);
+    // Значения других вариантов, о которых вариант по умолчанию не знает, тоже убираются
+    for c in &t.choices {
+        for x in t.all_entries(e, s, Some(c.key)) {
+            if entries.iter().all(|y| (&y.path, &y.name) != (&x.path, &x.name)) {
+                entries.push(x);
+            }
+        }
+    }
+    // У варианта по умолчанию его значения и есть значения Windows
+    let own = t.default_choice.map(|k| t.all_entries(e, s, Some(k))).unwrap_or_default();
+    let written = entries.iter().try_for_each(|x| if own.contains(x) { x.write(e, &x.value) } else { x.write(e, &x.default) });
+    written.and_then(|()| t.revert_default.map_or(Ok(()), |f| f(e, s)))
 }
 
 fn done(t: &Tweak, e: &mut Engine, result: Res, what: &str) -> Res {
@@ -303,7 +457,71 @@ fn done(t: &Tweak, e: &mut Engine, result: Res, what: &str) -> Res {
 pub fn all() -> Vec<Tweak> {
     let mut list = game::tweaks();
     list.extend(cs2::tweaks());
+    list.extend(game::more());
+    list.extend(system::tweaks());
+    list.extend(network::tweaks());
+    list.extend(security::tweaks());
+    list.extend(privacy::tweaks());
+    list.extend(interface::tweaks());
+    list.extend(apps::tweaks());
     list
+}
+
+/// Общие помощники разделов.
+pub(crate) mod util {
+    use super::*;
+
+    /// Отключает службы, сохранив тип запуска в записи. Службы, которых нет, пропускаются ядром.
+    pub fn disable_services(e: &mut Engine, names: &[&str], stop: bool) -> Res {
+        for n in names {
+            e.set_service_start(n, crate::engine::system::StartType::Disabled)?;
+            if stop {
+                e.stop_service(n)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Выключает задачи планировщика. Защищённые задачи (их меняет только SYSTEM) пропускаются с предупреждением.
+    pub fn disable_tasks(e: &mut Engine, tasks: &[&str]) {
+        for t in tasks {
+            if let Err(why) = e.set_task(t, false) {
+                e.log(Level::Warn, format!("Задача {t} не выключена: {why}"));
+            }
+        }
+    }
+
+    /// Включает задачи, которые есть в системе (откат без резервной копии).
+    pub fn enable_tasks(e: &mut Engine, tasks: &[&str]) -> Res {
+        for t in tasks {
+            if e.task_enabled(t) == Some(false) {
+                e.set_task(t, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Удаляет триггеры запуска службы: раздел сохраняется целиком и возвращается при откате.
+    pub fn remove_triggers(e: &mut Engine, services: &[&str]) -> Res {
+        for s in services {
+            let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{s}\TriggerInfo");
+            if let Err(why) = e.delete_key(&key) {
+                e.log(Level::Warn, format!("Триггеры {s} не удалены: {why}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Пишет значение, если это возможно; часть разделов защищена — тогда пункт продолжает работу.
+    pub fn try_set(e: &mut Engine, path: &str, name: &str, value: impl Into<RegData>) {
+        if let Err(why) = e.set_reg(path, name, value) {
+            e.log(Level::Warn, format!("Пропущено {path}\\{name}: {why}"));
+        }
+    }
+
+    pub fn ps_list(items: &[String]) -> String {
+        items.iter().map(|x| format!("'{}'", x.replace('\'', "''"))).collect::<Vec<_>>().join(",")
+    }
 }
 
 #[cfg(test)]

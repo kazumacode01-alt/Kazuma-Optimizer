@@ -4,7 +4,9 @@ use super::state::{BcdBackup, ServiceBackup, TaskBackup};
 use super::{Engine, Level, Mode, Res};
 use std::collections::BTreeMap;
 use windows_sys::Win32::Foundation::SYSTEMTIME;
+use windows_sys::Win32::System::Restore::{BEGIN_SYSTEM_CHANGE, END_SYSTEM_CHANGE, MODIFY_SETTINGS, RESTOREPOINTINFOW, SRSetRestorePointW, STATEMGRSTATUS};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_SETMOUSE, SPI_SETMOUSESPEED, SPIF_SENDCHANGE, SystemParametersInfoW};
 
 /// Местное время в виде 2026-12-13T16:04:05.
 pub fn local_time() -> String {
@@ -12,6 +14,26 @@ pub fn local_time() -> String {
     // SAFETY: функция только заполняет переданную структуру.
     unsafe { GetLocalTime(&mut t) };
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+/// Смещение местного времени от UTC: «+05:00».
+pub fn utc_offset() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetSystemTime;
+    let (mut l, mut u) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: функции только заполняют переданные структуры.
+    unsafe {
+        GetLocalTime(&mut l);
+        GetSystemTime(&mut u);
+    }
+    let mins = |t: &SYSTEMTIME| i32::from(t.wDay) * 1440 + i32::from(t.wHour) * 60 + i32::from(t.wMinute);
+    let mut d = mins(&l) - mins(&u);
+    // Переход через границу месяца
+    if d > 14 * 60 {
+        d -= 1440 * ((d + 720) / 1440);
+    } else if d < -14 * 60 {
+        d += 1440 * ((-d + 720) / 1440);
+    }
+    format!("{}{:02}:{:02}", if d < 0 { '-' } else { '+' }, d.abs() / 60, d.abs() % 60)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,15 +151,21 @@ impl Engine {
 
     // ----- Загрузчик -----
 
-    pub fn bcd_values(&mut self) -> &BTreeMap<String, String> {
-        if self.bcd_cache.is_none() {
-            let out = self.query("bcdedit", &["/enum", "{current}"]).unwrap_or_default();
-            self.bcd_cache = Some(parse_bcd(&out.text));
+    /// Параметры текущей записи загрузчика. Читаются один раз и кешируются до первого изменения.
+    pub fn bcd_values(&self) -> BTreeMap<String, String> {
+        if let Some(c) = self.bcd_cache.borrow().as_ref() {
+            return c.clone();
         }
-        self.bcd_cache.get_or_insert_default()
+        let text = match self.mode {
+            Mode::Test => self.fakes.get("bcdedit /enum {current}").cloned().unwrap_or_default(),
+            _ => super::process::run("bcdedit", &["/enum", "{current}"]).text,
+        };
+        let map = parse_bcd(&text);
+        *self.bcd_cache.borrow_mut() = Some(map.clone());
+        map
     }
 
-    pub fn bcd(&mut self, name: &str) -> Option<String> {
+    pub fn bcd(&self, name: &str) -> Option<String> {
         self.bcd_values().get(&name.to_ascii_lowercase()).cloned()
     }
 
@@ -153,7 +181,7 @@ impl Engine {
     pub fn set_bcd(&mut self, name: &str, value: &str) -> Res {
         self.assert_writable(&format!("загрузчик: {name}"))?;
         self.backup_bcd(name);
-        self.bcd_cache = None;
+        *self.bcd_cache.borrow_mut() = None;
         self.exec_ok("bcdedit", &["/set", "{current}", name, value]).map(drop)
     }
 
@@ -163,7 +191,7 @@ impl Engine {
             return Ok(());
         }
         self.backup_bcd(name);
-        self.bcd_cache = None;
+        *self.bcd_cache.borrow_mut() = None;
         self.exec_ok("bcdedit", &["/deletevalue", "{current}", name]).map(drop)
     }
 
@@ -210,6 +238,52 @@ impl Engine {
             return Ok(());
         }
         self.change_task(path, enabled)
+    }
+}
+
+impl Engine {
+    // ----- Прочее -----
+
+    /// Точка восстановления системы. Ошибка — защита системы выключена или точка уже создавалась сегодня.
+    pub fn restore_point(&mut self, description: &str) -> Res {
+        self.action("Точка восстановления", || {
+            let mut text = [0u16; 256];
+            for (d, s) in text.iter_mut().zip(description.encode_utf16().take(255)) {
+                *d = s;
+            }
+            let mut info = RESTOREPOINTINFOW { dwEventType: BEGIN_SYSTEM_CHANGE, dwRestorePtType: MODIFY_SETTINGS, ..Default::default() };
+            info.szDescription = text;
+            let mut status = STATEMGRSTATUS::default();
+            // SAFETY: структуры инициализированы и живут до конца вызовов; описание завершается нулём.
+            unsafe {
+                if SRSetRestorePointW(&info, &mut status) == 0 {
+                    let code = { status.nStatus };
+                    return Err(format!("точка восстановления не создана (код {code})"));
+                }
+                info.dwEventType = END_SYSTEM_CHANGE;
+                info.llSequenceNumber = status.llSequenceNumber;
+                SRSetRestorePointW(&info, &mut status);
+            }
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// Применяет настройки мыши из реестра сразу, без повторного входа в систему.
+    pub fn apply_mouse(&mut self) -> Res {
+        const MOUSE: &str = r"HKCU\Control Panel\Mouse";
+        let num = |e: &Self, n: &str, d: u32| e.reg(MOUSE, n).and_then(|v| v.as_u32()).unwrap_or(d);
+        let mut accel = [num(self, "MouseThreshold1", 6), num(self, "MouseThreshold2", 10), num(self, "MouseSpeed", 1)];
+        let speed = num(self, "MouseSensitivity", 10) as usize;
+        self.action("Настройки мыши (SystemParametersInfo)", || {
+            // SAFETY: массив из трёх чисел — формат SPI_SETMOUSE; скорость передаётся самим указателем.
+            unsafe {
+                SystemParametersInfoW(SPI_SETMOUSE, 0, accel.as_mut_ptr().cast(), SPIF_SENDCHANGE);
+                SystemParametersInfoW(SPI_SETMOUSESPEED, 0, speed as *mut _, SPIF_SENDCHANGE);
+            }
+            Ok(())
+        })
+        .map(drop)
     }
 }
 

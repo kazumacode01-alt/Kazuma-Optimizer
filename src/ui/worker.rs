@@ -1,8 +1,11 @@
 //! Рабочий поток: единственный владелец ядра. Интерфейс шлёт задания и получает готовые данные.
+//! Проверка сети и замер прерываний идут в своих потоках: им ядро нужно только для чтения.
 
 use crate::catalog::{self, Entry, Status, Tweak};
-use crate::engine::Engine;
-use crate::sys::Sys;
+use crate::engine::system::StartType;
+use crate::engine::{Engine, Level, Mode};
+use crate::sys::{Probe, Sys};
+use crate::tools::{apps, devices, diag, downloads, interrupts, netcheck, play, services};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -11,7 +14,21 @@ pub enum Job {
     /// Несколько твиков подряд: вариант выбирается из рекомендованных, если не задан.
     Apply(Vec<(&'static str, Option<&'static str>)>),
     Revert(Vec<&'static str>),
+    /// Профиль: точка восстановления, затем пункты по порядку.
+    Profile(Vec<(&'static str, Option<&'static str>)>),
     Reboot,
+    RestartExplorer,
+    Diagnostics,
+    LoadServices,
+    Services(Vec<(String, StartType)>),
+    LoadDevices,
+    Devices(Vec<devices::Change>),
+    LoadApps,
+    RemoveApps(apps::Plan),
+    Download(Vec<&'static str>),
+    Play(play::Options),
+    RestoreSession,
+    Open(String),
 }
 
 /// Всё, что нужно показать про один твик.
@@ -25,47 +42,196 @@ pub struct View {
 }
 
 pub enum Event {
-    Views { views: HashMap<&'static str, View>, reboot: bool },
-    Progress(&'static str),
-    Done { ok: usize, errors: Vec<(&'static str, String)>, reverted: bool },
+    Views { views: HashMap<&'static str, View>, reboot: bool, explorer: bool, session: bool },
+    Progress(String),
+    /// Задание выполнено полностью (после него может прийти только обновление состояния).
+    Finished,
+    Done { ok: usize, errors: Vec<(String, String)>, reverted: bool },
+    Message(Result<String, String>),
+    Diagnostics(Vec<diag::Item>),
+    Services(Vec<services::Row>),
+    Devices(Vec<devices::Device>, Vec<usize>),
+    Apps { packages: Vec<apps::Package>, edge: bool, onedrive: bool },
+    Download { id: &'static str, done: u64, total: u64 },
+    DownloadDone { id: &'static str, error: Option<String> },
+    Play(play::Stage),
+    PlayDone(Result<play::Report, String>),
+    Net(netcheck::Progress),
+    NetDone(Box<netcheck::Outcome>),
+    Measure(String),
+    MeasureDone(Vec<interrupts::Core>, Option<(f64, f64, f64)>),
 }
 
 pub struct Worker {
     jobs: Sender<Job>,
+    out: Sender<Event>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     pub events: Receiver<Event>,
+    data_dir: std::path::PathBuf,
+    test: bool,
 }
 
 impl Worker {
-    pub fn start(mut engine: Engine, sys: Sys, wake: impl Fn() + Send + 'static) -> Self {
+    pub fn start(mut engine: Engine, mut sys: Sys, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(wake);
         let (jobs, inbox) = channel();
         let (out, events) = channel();
+        let (data_dir, test) = (engine.data_dir().to_path_buf(), engine.mode() == Mode::Test);
+        let (tx, w) = (out.clone(), wake.clone());
         std::thread::spawn(move || {
             let tweaks = catalog::all();
             let send = |e: Event| {
-                let _ = out.send(e);
-                wake();
+                let _ = tx.send(e);
+                w();
             };
-            while let Ok(job) = inbox.recv() {
-                match job {
-                    Job::Refresh => {}
-                    Job::Apply(list) => send(run(&tweaks, list.into_iter(), false, &mut engine, &sys, &send)),
-                    Job::Revert(list) => send(run(&tweaks, list.into_iter().map(|id| (id, None)), true, &mut engine, &sys, &send)),
-                    Job::Reboot => {
-                        let r = engine.exec_ok("shutdown", &["/r", "/t", "5", "/c", "Kazuma Optimizer: перезагрузка для применения настроек"]);
-                        if let Err(e) = r {
-                            send(Event::Done { ok: 0, errors: vec![("Перезагрузка", e)], reverted: false });
-                        }
-                    }
+            // Окно закрыли посреди матча — возвращаем временные настройки игрового сеанса
+            if play::session_pending(&engine) && !crate::process_running("cs2.exe") && engine.mode() == Mode::Live {
+                match play::session_restore(&mut engine) {
+                    Ok(_) => send(Event::Message(Ok("Настройки прерванного игрового сеанса возвращены".into()))),
+                    Err(e) => send(Event::Message(Err(format!("Игровой сеанс: {e}")))),
                 }
-                let views = tweaks.iter().map(|t| (t.id, view(t, &engine, &sys))).collect();
-                send(Event::Views { views, reboot: engine.reboot_needed });
+            }
+            let mut probed = false;
+            while let Ok(job) = inbox.recv() {
+                let refresh = !matches!(job, Job::Diagnostics | Job::LoadServices | Job::LoadDevices | Job::LoadApps | Job::Open(_));
+                handle(job, &tweaks, &mut engine, &mut sys, &send);
+                if refresh {
+                    send(views(&tweaks, &engine, &sys));
+                }
+                send(Event::Finished);
+                // Медленные сведения — после первой быстрой отрисовки и после каждого изменения
+                if refresh && (!probed || engine.mode() != Mode::ReadOnly) {
+                    sys.probe = Probe::read(&engine).or(sys.probe.take());
+                    probed = true;
+                    send(views(&tweaks, &engine, &sys));
+                }
             }
         });
-        Self { jobs, events }
+        Self { jobs, out, wake, events, data_dir, test }
     }
 
     pub fn send(&self, job: Job) {
         let _ = self.jobs.send(job);
+    }
+
+    fn background(&self, f: impl FnOnce(&dyn Fn(Event)) + Send + 'static) {
+        let (out, wake) = (self.out.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            f(&|e| {
+                let _ = out.send(e);
+                wake();
+            });
+        });
+    }
+
+    /// Проверка интернета в своём потоке: ядро «только чтение», ничего не меняет.
+    pub fn check_network(&self, seconds: u64) {
+        let (dir, mode) = (self.data_dir.clone(), if self.test { Mode::Test } else { Mode::ReadOnly });
+        self.background(move |send| {
+            let Ok(mut e) = Engine::new(mode, dir) else { return };
+            let out = netcheck::run(&mut e, seconds, &|p| send(Event::Net(p)));
+            send(Event::NetDone(Box::new(out)));
+        });
+    }
+
+    /// Замер прерываний и DPC. `delay` — время, чтобы переключиться в игру.
+    pub fn measure(&self, seconds: u64, delay: u64) {
+        self.background(move |send| {
+            for left in (1..=delay).rev() {
+                send(Event::Measure(format!("Переключитесь в CS2 — замер начнётся через {left} с")));
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            send(Event::Measure(format!("Идёт замер {seconds} с — {}", if delay > 0 { "играйте" } else { "не трогайте мышь и клавиатуру" })));
+            let cores = interrupts::measure(seconds);
+            send(Event::MeasureDone(cores, interrupts::timer_resolution()));
+        });
+    }
+}
+
+fn handle(job: Job, tweaks: &[Tweak], e: &mut Engine, s: &mut Sys, send: &dyn Fn(Event)) {
+    match job {
+        Job::Refresh => {}
+        Job::Apply(list) => send(run(tweaks, list.into_iter(), false, e, s, send)),
+        Job::Revert(list) => send(run(tweaks, list.into_iter().map(|id| (id, None)), true, e, s, send)),
+        Job::Profile(list) => {
+            send(Event::Progress("Точка восстановления".into()));
+            if let Err(why) = e.restore_point("Kazuma Optimizer") {
+                e.log(Level::Warn, format!("Точка восстановления не создана: {why}"));
+            }
+            let done = run(tweaks, list.into_iter(), false, e, s, send);
+            if e.explorer_pending {
+                send(Event::Progress("Перезапуск Проводника".into()));
+                let _ = e.restart_explorer();
+            }
+            send(done);
+        }
+        Job::Reboot => {
+            let r = e.exec_ok("shutdown", &["/r", "/t", "5", "/c", "Kazuma Optimizer: перезагрузка для применения настроек"]);
+            if let Err(why) = r {
+                send(Event::Message(Err(format!("Перезагрузка: {why}"))));
+            }
+        }
+        Job::RestartExplorer => {
+            send(Event::Progress("Перезапуск Проводника".into()));
+            send(Event::Message(e.restart_explorer().map(|()| "Проводник перезапущен".into())));
+        }
+        Job::Diagnostics => {
+            send(Event::Progress("Сбор сведений о системе".into()));
+            if s.probe.is_none() {
+                s.probe = Probe::read(e);
+            }
+            send(Event::Diagnostics(diag::collect(e, s)));
+        }
+        Job::LoadServices => {
+            send(Event::Progress("Чтение служб".into()));
+            send(Event::Services(services::rows(e)));
+        }
+        Job::Services(changes) => {
+            send(Event::Progress("Службы".into()));
+            let r = services::apply(e, &changes);
+            send(Event::Message(r.map(|n| format!("Изменено служб: {n}. Действует сразу, отключённые остановлены"))));
+            send(Event::Services(services::rows(e)));
+        }
+        Job::LoadDevices => send(Event::Devices(devices::devices(e), crate::sys::core_first_threads())),
+        Job::Devices(changes) => {
+            send(Event::Progress("Прерывания устройств".into()));
+            let r = devices::apply(e, &changes);
+            send(Event::Message(r.map(|n| format!("Изменено устройств: {n}. Начнёт действовать после перезагрузки"))));
+            send(Event::Devices(devices::devices(e), crate::sys::core_first_threads()));
+        }
+        Job::LoadApps => {
+            send(Event::Progress("Чтение списка приложений".into()));
+            send(Event::Apps { packages: apps::packages(e), edge: apps::edge_installed(e), onedrive: apps::onedrive_installed() });
+        }
+        Job::RemoveApps(plan) => {
+            e.log(Level::Info, "=== Удаление приложений");
+            let errors = apps::run(e, &plan, &|step| send(Event::Progress(step.into())));
+            send(Event::Done { ok: usize::from(errors.is_empty()), errors, reverted: false });
+            send(Event::Apps { packages: apps::packages(e), edge: apps::edge_installed(e), onedrive: apps::onedrive_installed() });
+        }
+        Job::Download(ids) => {
+            for id in ids {
+                let Some(app) = downloads::APPS.iter().find(|a| a.id == id) else { continue };
+                send(Event::Progress(format!("Скачивание: {}", app.name)));
+                let r = downloads::fetch(e, app, &|done, total| send(Event::Download { id, done, total }));
+                send(Event::DownloadDone { id, error: r.err() });
+            }
+        }
+        Job::Play(opts) => {
+            send(Event::Progress("Запуск CS2".into()));
+            e.log(Level::Info, "=== Запуск CS2");
+            let r = play::run(e, s, opts, &|st| send(Event::Play(st)));
+            send(Event::PlayDone(r));
+        }
+        Job::RestoreSession => {
+            let r = play::session_restore(e);
+            send(Event::Message(r.map(|done| if done { "Настройки сеанса возвращены".into() } else { "Незавершённого сеанса нет — возвращать нечего".into() })));
+        }
+        Job::Open(target) => {
+            if let Err(why) = e.open_item(&target, None) {
+                send(Event::Message(Err(why)));
+            }
+        }
     }
 }
 
@@ -80,11 +246,11 @@ fn run(
     let (mut ok, mut errors) = (0, vec![]);
     for (id, choice) in list {
         let Some(t) = tweaks.iter().find(|t| t.id == id) else { continue };
-        send(Event::Progress(t.title));
-        let r = if reverted { catalog::revert(t, e, s) } else { catalog::apply(t, choice.or(t.recommended()), e, s) };
+        send(Event::Progress(t.title.into()));
+        let r = if reverted { catalog::revert(t, e, s) } else { catalog::apply(t, choice.or(t.recommended_for(s)), e, s) };
         match r {
             Ok(()) => ok += 1,
-            Err(why) => errors.push((t.title, why)),
+            Err(why) => errors.push((t.title.to_string(), why)),
         }
     }
     Event::Done { ok, errors, reverted }
@@ -100,14 +266,19 @@ fn change(x: &Entry) -> String {
 fn view(t: &Tweak, e: &Engine, s: &Sys) -> View {
     let status = catalog::status(t, e, s);
     let available = t.unavailable(s).is_none();
-    let choice = status.choice.or(t.recommended());
+    let choice = status.choice.or(t.recommended_for(s));
     View {
         note: available.then(|| t.note.and_then(|f| f(e, s))).flatten(),
         saved: e.record(t.id).map(|r| r.applied_at.clone().unwrap_or_default()),
         can_revert: available && t.can_revert(e),
-        changes: if available { t.all_entries(e, s, choice).iter().map(change).collect() } else { vec![] },
+        changes: if available && t.is_tweak() { t.all_entries(e, s, choice).iter().map(change).collect() } else { vec![] },
         status,
     }
+}
+
+fn views(tweaks: &[Tweak], e: &Engine, s: &Sys) -> Event {
+    let views = tweaks.iter().map(|t| (t.id, view(t, e, s))).collect();
+    Event::Views { views, reboot: e.reboot_needed, explorer: e.explorer_pending, session: play::session_pending(e) }
 }
 
 #[cfg(test)]
@@ -117,11 +288,13 @@ mod tests {
     use crate::engine::tests::Sandbox;
     use std::time::Duration;
 
+    /// События одного задания и состояние после него.
     fn wait(w: &Worker) -> (Vec<Event>, HashMap<&'static str, View>) {
-        let mut seen = vec![];
+        let (mut seen, mut last) = (vec![], None);
         loop {
-            match w.events.recv_timeout(Duration::from_secs(10)).expect("рабочий поток молчит") {
-                Event::Views { views, .. } => return (seen, views),
+            match w.events.recv_timeout(Duration::from_secs(20)).expect("рабочий поток молчит") {
+                Event::Views { views, .. } => last = Some(views),
+                Event::Finished => return (seen, last.expect("нет состояния")),
                 e => seen.push(e),
             }
         }

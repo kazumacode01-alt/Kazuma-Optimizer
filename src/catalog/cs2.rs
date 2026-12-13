@@ -250,8 +250,8 @@ pub fn tweaks() -> Vec<Tweak> {
                       звук и клавиши не трогаются. Игра должна быть закрыта.",
             needs: &[Need::Cs2],
             choices: vec![
-                Choice { key: "clean", label: "Чистый — без размытия и лишних надписей", short: "чистый", recommended: true, entries: vec![] },
-                Choice { key: "max", label: "Максимум — ещё без аватаров, отчёта раунда и переходов", short: "максимум", recommended: false, entries: vec![] },
+                ch("clean", "Чистый — без размытия и лишних надписей", "чистый").rec(),
+                ch("max", "Максимум — ещё без аватаров, отчёта раунда и переходов", "максимум"),
             ],
             apply: Some(|e, s, c| {
                 let names = HUD.map(|v| v.name);

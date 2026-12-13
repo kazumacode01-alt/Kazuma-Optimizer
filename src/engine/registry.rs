@@ -3,15 +3,23 @@
 use super::state::{DeletedKey, KeyTree, RegBackup, TreeValue};
 use super::{Engine, Level, Mode, RegData, Res};
 use std::io::ErrorKind;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use winreg::RegKey;
 use winreg::enums::*;
 
 const SANDBOX_ROOT: &str = r"Software\KazumaOptimizer.Test";
 
+/// Сколько песочниц сейчас живо. Общий раздел удаляется последней: иначе соседний тест получил бы
+/// «раздел отмечен для удаления» посреди записи.
+static LIVE: Mutex<usize> = Mutex::new(0);
+
 /// У каждого ядра в режиме Test своя песочница: тесты идут параллельно.
-pub(super) fn new_sandbox() -> String {
+pub(super) fn new_sandbox(test: bool) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    if test && let Ok(mut n) = LIVE.lock() {
+        *n += 1;
+    }
     format!(r"{SANDBOX_ROOT}\{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
@@ -82,6 +90,14 @@ impl Engine {
 
     pub fn key_exists(&self, path: &str) -> bool {
         self.open(path, KEY_READ).is_ok()
+    }
+
+    /// Раздел есть, даже если читать его нельзя (часть разделов устройств открыта только SYSTEM).
+    pub fn key_present(&self, path: &str) -> bool {
+        match self.open(path, KEY_READ) {
+            Ok(_) => true,
+            Err(e) => e.kind() == ErrorKind::PermissionDenied,
+        }
     }
 
     /// Раздел есть и в него можно писать (часть разделов принадлежит TrustedInstaller). Ничего не меняет.
@@ -264,8 +280,12 @@ impl Engine {
         if self.mode == Mode::Test {
             let root = RegKey::predef(HKEY_CURRENT_USER);
             let _ = root.delete_subkey_all(&self.sandbox);
-            // Общий раздел удаляется, только когда опустел: рядом могут идти другие тесты
-            let _ = root.delete_subkey(SANDBOX_ROOT);
+            let Ok(mut n) = LIVE.lock() else { return };
+            *n = n.saturating_sub(1);
+            // Общий раздел удаляется, только когда опустел: рядом могут идти другие процессы тестов
+            if *n == 0 {
+                let _ = root.delete_subkey(SANDBOX_ROOT);
+            }
         }
     }
 }

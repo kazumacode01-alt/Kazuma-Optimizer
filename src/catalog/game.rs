@@ -1,7 +1,10 @@
-//! Раздел «Игра и задержки»: Windows и драйвер.
+//! Раздел «Игра и задержки»: Windows, драйвер видеокарты и Steam.
 
 use super::*;
 use crate::sys;
+use crate::vdf::Vdf;
+use serde_json::json;
+use std::path::PathBuf;
 
 const GCS: &str = r"HKCU\System\GameConfigStore";
 const GAME_BAR: &str = r"HKCU\Software\Microsoft\GameBar";
@@ -13,6 +16,9 @@ const KERNEL: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\ker
 const MOUSE: &str = r"HKCU\Control Panel\Mouse";
 const IFEO: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
 const FTH: &str = r"HKLM\SOFTWARE\Microsoft\FTH";
+const MMCSS: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\MMCSS";
+pub(super) const SYSTEM_PROFILE: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
+const STEAM: &str = r"HKCU\Software\Valve\Steam";
 
 /// Меняет один параметр в строке «Имя=Значение;Имя2=Значение2;».
 fn dx_setting(current: &str, name: &str, value: Option<&str>) -> String {
@@ -48,6 +54,10 @@ fn with_priority(exe: &str, class: u32) -> Entry {
     reg(format!(r"{IFEO}\{exe}\PerfOptions"), "CpuPriorityClass", class)
 }
 
+/// Веб-помощники, которые живут весь сеанс.
+const BACKGROUND: [&str; 6] =
+    ["steamwebhelper.exe", "msedgewebview2.exe", "EpicWebHelper.exe", "OneDrive.exe", "PhoneExperienceHost.exe", "Widgets.exe"];
+
 pub fn tweaks() -> Vec<Tweak> {
     let t = |id, title| Tweak::new(Section::Game, id, title);
     vec![
@@ -55,36 +65,25 @@ pub fn tweaks() -> Vec<Tweak> {
             summary: "Игра выводит кадры напрямую, минуя композитор Windows",
             details: "По умолчанию Windows подменяет полный экран «оптимизированным» (FSO): кадры проходят через \
                       композитор DWM, это около 0,1 мс на кадр и лишняя синхронизация. FSE — настоящий эксклюзивный \
-                      полный экран. Включается сразу для всех игр. В самой CS2 должен стоять режим «Полный экран».",
+                      полный экран. Включается сразу для всех игр. В самой CS2 должен стоять режим «Полный экран» — \
+                      его ставит пункт «CS2: полный экран и Reflex».",
             impact: Impact::Medium,
             choices: vec![
-                Choice {
-                    key: "fse",
-                    label: "Эксклюзивный полный экран (FSE)",
-                    short: "FSE",
-                    recommended: true,
-                    entries: vec![
-                        reg(GCS, "GameDVR_FSEBehaviorMode", 2),
-                        reg(GCS, "GameDVR_HonorUserFSEBehaviorMode", 1),
-                        reg(GCS, "GameDVR_DXGIHonorFSEWindowsCompatible", 1),
-                        reg(GCS, "GameDVR_FSEBehavior", 2),
-                        reg(GCS, "GameDVR_DSEBehavior", 2),
-                        reg(GCS, "GameDVR_EFSEFeatureFlags", 0),
-                    ],
-                },
-                Choice {
-                    key: "fso",
-                    label: "Как в Windows (FSO)",
-                    short: "FSO",
-                    recommended: false,
-                    entries: vec![
-                        reg(GCS, "GameDVR_FSEBehaviorMode", 0),
-                        reg(GCS, "GameDVR_HonorUserFSEBehaviorMode", 0),
-                        reg(GCS, "GameDVR_DXGIHonorFSEWindowsCompatible", 0),
-                        unset(GCS, "GameDVR_FSEBehavior"),
-                        unset(GCS, "GameDVR_DSEBehavior"),
-                    ],
-                },
+                ch("fse", "Эксклюзивный полный экран (FSE)", "FSE").rec().with(vec![
+                    reg(GCS, "GameDVR_FSEBehaviorMode", 2),
+                    reg(GCS, "GameDVR_HonorUserFSEBehaviorMode", 1),
+                    reg(GCS, "GameDVR_DXGIHonorFSEWindowsCompatible", 1),
+                    reg(GCS, "GameDVR_FSEBehavior", 2),
+                    reg(GCS, "GameDVR_DSEBehavior", 2),
+                    reg(GCS, "GameDVR_EFSEFeatureFlags", 0),
+                ]),
+                ch("fso", "Как в Windows (FSO)", "FSO").with(vec![
+                    reg(GCS, "GameDVR_FSEBehaviorMode", 0),
+                    reg(GCS, "GameDVR_HonorUserFSEBehaviorMode", 0),
+                    reg(GCS, "GameDVR_DXGIHonorFSEWindowsCompatible", 0),
+                    unset(GCS, "GameDVR_FSEBehavior"),
+                    unset(GCS, "GameDVR_DSEBehavior"),
+                ]),
             ],
             default_choice: Some("fso"),
             apply: Some(|e, _, c| set_dx(e, "SwapEffectUpgradeEnable", (c == Some("fse")).then_some("0"))),
@@ -110,15 +109,40 @@ pub fn tweaks() -> Vec<Tweak> {
                 let stub = format!("\"{}\\System32\\systray.exe\"", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
                 for proto in ["ms-gamebar", "ms-gamebarservices"] {
                     let key = format!(r"HKCU\Software\Classes\{proto}");
-                    list.push(reg(&key, "(Default)", format!("URL:{proto}").as_str()));
-                    list.push(reg(&key, "URL Protocol", ""));
-                    list.push(reg(&key, "NoOpenWith", ""));
-                    list.push(reg(format!(r"{key}\shell\open\command"), "(Default)", stub.as_str()));
+                    list.push(text(&key, "(Default)", &format!("URL:{proto}")));
+                    list.push(text(&key, "URL Protocol", ""));
+                    list.push(text(&key, "NoOpenWith", ""));
+                    list.push(text(format!(r"{key}\shell\open\command"), "(Default)", &stub));
                 }
                 list
             },
+            apply: Some(|e, _, _| e.kill(&["GameBar.exe", "bcastdvr.exe"])),
             note: Some(x3d_note),
             ..t("game.gamebar", "Отключить Game Bar и Игровой режим")
+        },
+        Tweak {
+            kind: Kind::Action,
+            irreversible: true,
+            summary: "Убирает оверлей Xbox из системы совсем",
+            details: "Удаляет Xbox Game Bar для всех пользователей и из образа системы, чтобы он не появлялся в фоне. \
+                      Вернуть его можно только из Microsoft Store («Xbox Game Bar»). Сначала включите пункт «Отключить \
+                      Game Bar и Игровой режим»: он ставит заглушку на ссылки ms-gamebar.",
+            choices: vec![ch("remove", "Удалить Xbox Game Bar", "удалить").rec()],
+            apply: Some(|e, _, _| {
+                e.powershell(
+                    "Удаление Xbox Game Bar",
+                    "Get-AppxPackage -AllUsers -Name Microsoft.XboxGamingOverlay | Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue; \
+                     Get-AppxProvisionedPackage -Online | Where-Object { $_.DisplayName -eq 'Microsoft.XboxGamingOverlay' } | Remove-AppxProvisionedPackage -Online | Out-Null",
+                )
+                .map(drop)
+            }),
+            status: Some(|_, s| match s.probe.as_ref().and_then(|p| p.game_bar) {
+                Some(true) => Status::new(State::Info, "установлен"),
+                Some(false) => Status::new(State::Info, "удалён"),
+                None => Status::new(State::Info, "действие"),
+            }),
+            note: Some(x3d_note),
+            ..t("game.gamebar.remove", "Удалить приложение Xbox Game Bar")
         },
         Tweak {
             summary: "Очередью кадров управляет сама видеокарта",
@@ -128,8 +152,8 @@ pub fn tweaks() -> Vec<Tweak> {
             impact: Impact::Medium,
             reboot: true,
             choices: vec![
-                Choice { key: "on", label: "Включить", short: "включено", recommended: true, entries: vec![reg(GRAPHICS, "HwSchMode", 2)] },
-                Choice { key: "off", label: "Выключить", short: "выключено", recommended: false, entries: vec![reg(GRAPHICS, "HwSchMode", 1)] },
+                ch("on", "Включить", "включено").rec().with(vec![reg(GRAPHICS, "HwSchMode", 2)]),
+                ch("off", "Выключить", "выключено").with(vec![reg(GRAPHICS, "HwSchMode", 1)]),
             ],
             revert_default: Some(|e, _| e.delete_reg(GRAPHICS, "HwSchMode")),
             ..t("game.hags", "Аппаратное планирование GPU (HAGS)")
@@ -139,9 +163,9 @@ pub fn tweaks() -> Vec<Tweak> {
             details: "Win32PrioritySeparation задаёт длину квантов процессора. 0x18 — фиксированный длинный квант: \
                       фоновый поток с тем же приоритетом не вытеснит поток игры посреди работы. Действует сразу.",
             choices: vec![
-                Choice { key: "18", label: "0x18 — фиксированный длинный квант", short: "0x18", recommended: true, entries: vec![reg(PRIORITY, "Win32PrioritySeparation", 0x18)] },
-                Choice { key: "26", label: "0x26 — короткий квант, приоритет активного окна", short: "0x26", recommended: false, entries: vec![reg(PRIORITY, "Win32PrioritySeparation", 0x26)] },
-                Choice { key: "default", label: "2 — как в Windows", short: "по умолчанию", recommended: false, entries: vec![reg(PRIORITY, "Win32PrioritySeparation", 2)] },
+                ch("18", "0x18 — фиксированный длинный квант", "0x18").rec().with(vec![reg(PRIORITY, "Win32PrioritySeparation", 0x18)]),
+                ch("26", "0x26 — короткий квант, приоритет активного окна", "0x26").with(vec![reg(PRIORITY, "Win32PrioritySeparation", 0x26)]),
+                ch("default", "2 — как в Windows", "по умолчанию").with(vec![reg(PRIORITY, "Win32PrioritySeparation", 2)]),
             ],
             default_choice: Some("default"),
             ..t("game.win32prio", "Кванты планировщика")
@@ -156,16 +180,57 @@ pub fn tweaks() -> Vec<Tweak> {
             ..t("game.timer", "Системный таймер только на ядре 0")
         },
         Tweak {
+            summary: "По типу драйвера сетевой карты: NDIS — вкл, NetAdapterCx — выкл",
+            details: "Служба MMCSS помогает звуку не заикаться под нагрузкой, а при драйвере сетевой карты на NDIS \
+                      переносит обработку сети с уровня DPC на уровень потоков. Рекомендация автора LLC: драйвер \
+                      NetAdapterCx — MMCSS выключить, NDIS — оставить с SystemResponsiveness 10. Ограничение сети при \
+                      звуке снимает пункт «Сетевой стек». Если после выключения заикается звук — включите обратно.",
+            impact: Impact::Medium,
+            reboot: true,
+            choices: vec![
+                ch("auto", "Автоматически по типу драйвера сети", "авто").rec(),
+                ch("off", "Выключить MMCSS", "выключена").with(vec![reg(MMCSS, "Start", 4).or(2)]),
+                ch("on", "Включить с оптимальными параметрами", "включена")
+                    .with(vec![reg(MMCSS, "Start", 2).or(2), reg(SYSTEM_PROFILE, "SystemResponsiveness", 10).or(20)]),
+            ],
+            apply: Some(|e, s, c| {
+                if c != Some("auto") {
+                    return Ok(());
+                }
+                let mode = sys::mmcss_recommendation(s).map_or("on", |(m, _)| m);
+                e.set_data("AutoChoice", json!(mode));
+                e.set_reg(MMCSS, "Start", if mode == "off" { 4 } else { 2 })?;
+                if mode == "on" { e.set_reg(SYSTEM_PROFILE, "SystemResponsiveness", 10) } else { Ok(()) }
+            }),
+            status: Some(|e, _| {
+                let off = e.reg_u32(MMCSS, "Start") == Some(4);
+                let text = if off { "выключена" } else { "включена" };
+                match e.record("game.mmcss") {
+                    Some(r) if r.choice.as_deref() == Some("auto") => Status::new(State::Applied, format!("авто: {text}")).with("auto"),
+                    Some(_) => Status::new(State::Applied, text).with(if off { "off" } else { "on" }),
+                    None => Status::new(State::Default, text),
+                }
+            }),
+            note: Some(|_, s| Some(match sys::mmcss_recommendation(s) {
+                Some((_, why)) => format!("Определено на этом ПК: {why}."),
+                None => "Тип драйвера сетевой карты ещё определяется…".into(),
+            })),
+            ..t("game.mmcss", "MMCSS по типу драйвера сети")
+        },
+        Tweak {
             summary: "Движение указателя 1:1, без ускорения",
             details: "Выключает «Повышенную точность установки указателя» и ставит скорость 6 из 11. CS2 читает мышь \
                       напрямую, поэтому в матче ничего не изменится, а на рабочем столе и в играх без raw input \
-                      движение станет линейным. Действует после повторного входа в систему.",
+                      движение станет линейным. Действует сразу.",
             entries: vec![
-                reg(MOUSE, "MouseSpeed", "0").or("1"),
-                reg(MOUSE, "MouseThreshold1", "0").or("6"),
-                reg(MOUSE, "MouseThreshold2", "0").or("10"),
-                reg(MOUSE, "MouseSensitivity", "10").or("10"),
+                text(MOUSE, "MouseSpeed", "0").or("1"),
+                text(MOUSE, "MouseThreshold1", "0").or("6"),
+                text(MOUSE, "MouseThreshold2", "0").or("10"),
+                text(MOUSE, "MouseSensitivity", "10").or("10"),
             ],
+            apply: Some(|e, _, _| e.apply_mouse()),
+            revert: Some(|e, _, _| e.apply_mouse()),
+            revert_default: Some(|e, _| e.apply_mouse()),
             ..t("game.mouse", "Мышь без акселерации")
         },
         Tweak {
@@ -174,7 +239,7 @@ pub fn tweaks() -> Vec<Tweak> {
                       Критично для ноутбуков с двумя видеокартами. На ПК с одной видеокартой ничего не меняет.",
             impact: Impact::High,
             needs: &[Need::Cs2],
-            dynamic: Some(|_, s| vec![reg(DX_PREFS, cs2_path(s), "GpuPreference=2;")]),
+            dynamic: Some(|_, s, _| vec![text(DX_PREFS, cs2_path(s), "GpuPreference=2;")]),
             note: Some(|_, s| Some(format!("Путь к игре: {}", cs2_path(s)))),
             ..t("game.cs2.gpu", "CS2 всегда на дискретной видеокарте")
         },
@@ -208,6 +273,154 @@ pub fn tweaks() -> Vec<Tweak> {
             }),
             ..t("game.fth", "Отключить Fault Tolerant Heap")
         },
+    ]
+}
+
+// ----- Профиль драйвера NVIDIA -----
+
+/// Где лежит NVIDIA Profile Inspector после скачивания.
+pub fn npi_path(e: &Engine) -> PathBuf {
+    super::apps::programs_dir(e).join(r"NvidiaProfileInspector\nvidiaProfileInspector.exe")
+}
+
+fn drs_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join(r"NVIDIA Corporation\Drs")
+}
+
+const NVIDIA_SERVICE: &str = "NVDisplay.ContainerLocalSystem";
+
+/// Профиль LLC для NVIDIA Profile Inspector: (ID параметра, значение, тип).
+const NVIDIA_PROFILE: [(u32, &str, &str); 43] = [
+    (390467, "2", "Dword"), (1686376, "0", "Dword"), (3066610, "1", "Dword"), (5912412, "2525368439", "Dword"),
+    (6600001, "1", "Dword"), (8102046, "1", "Dword"), (8703344, "1", "Dword"), (9990737, "0", "Dword"),
+    (11041231, "138504007", "Dword"), (11306135, "4294967295", "Dword"), (13510289, "20", "Dword"), (14019014, "0", "Dword"),
+    (15151633, "1", "Dword"), (270198627, "0", "Dword"), (270426537, "1", "Dword"), (271895433, "0", "Dword"),
+    (271965065, "0", "Dword"), (272354485, "1", "Dword"), (274197361, "1", "Dword"), (276158834, "0", "Dword"),
+    (276652957, "0", "Dword"), (276757595, "1", "Dword"), (277041152, "1", "Dword"), (278196567, "0", "Dword"),
+    (278196727, "0", "Dword"), (279476652, "1", "Dword"), (279476686, "0", "Dword"), (279476687, "1", "Dword"),
+    (282245910, "1", "Dword"), (282555346, "0", "Dword"), (283312195, "268435457", "Dword"), (283962569, "2", "Dword"),
+    (294973784, "0", "Dword"), (538751439, "OPTIMIZED-BY-LLC(LOW-LATENCY-CORP) - https://t.me/LowLatencyCorp", "String"),
+    (544392611, "0", "Dword"), (546258734, "1", "Dword"), (546907185, "3", "Dword"), (549528094, "1", "Dword"),
+    (550932728, "0", "Dword"), (983226, "1", "Dword"), (983227, "1", "Dword"), (983295, "AAAAQAAAAAA=", "Binary"),
+    (1343646814, "0", "Dword"),
+];
+
+fn nvidia_profile_xml() -> String {
+    let settings: String = NVIDIA_PROFILE
+        .iter()
+        .map(|(id, v, t)| format!("      <ProfileSetting><SettingNameInfo /><SettingID>{id}</SettingID><SettingValue>{v}</SettingValue><ValueType>{t}</ValueType></ProfileSetting>\r\n"))
+        .collect();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-16\"?>\r\n<ArrayOfProfile>\r\n  <Profile>\r\n    <Executeables />\r\n    <Settings>\r\n{settings}    </Settings>\r\n    <ExecutableFindFiles />\r\n  </Profile>\r\n</ArrayOfProfile>\r\n"
+    )
+}
+
+fn import_nvidia_profile(e: &mut Engine) -> Res {
+    let npi = npi_path(e);
+    if e.mode() != crate::engine::Mode::Test && !npi.is_file() {
+        return Err("NVIDIA Profile Inspector не скачан: «Приложения и службы» → «Скачивание программ».".into());
+    }
+    for f in ["nvdrsdb0.bin", "nvdrsdb1.bin"] {
+        let p = drs_dir().join(f);
+        if let Err(why) = e.backup_file(&p, false) {
+            e.log(Level::Warn, format!("Копия {f} не создана: {why}"));
+        }
+    }
+    // Профиль в UTF-16 с меткой порядка байт — так его сохраняет сам Profile Inspector
+    let bytes: Vec<u8> = [0xFF, 0xFE].into_iter().chain(nvidia_profile_xml().encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let file = e.write_temp("npi_profile_kazuma.nip", &bytes)?;
+    let code = e.run_program(&npi, &["-silentImport", &file.display().to_string()]);
+    let _ = e.remove_path(&file);
+    match code? {
+        0 => Ok(()),
+        c => Err(format!("NVIDIA Profile Inspector завершился с кодом {c}")),
+    }
+}
+
+fn restore_nvidia_profile(e: &mut Engine, rec: &Record) -> Res {
+    let files: Vec<_> = rec.files.iter().filter(|f| f.path.to_lowercase().contains("nvdrsdb")).cloned().collect();
+    if files.is_empty() {
+        return Err("Копии базы профилей нет — сбросьте профиль кнопкой «Restore» в NVIDIA Profile Inspector.".into());
+    }
+    e.stop_service(NVIDIA_SERVICE)?;
+    let r = files.iter().try_for_each(|f| e.copy_file(std::path::Path::new(&f.backup), std::path::Path::new(&f.path)));
+    e.start_service(NVIDIA_SERVICE)?;
+    r
+}
+
+// ----- Steam -----
+
+/// Значения в файлах профилей Steam: файл, путь к ключу, «вкл» (без оверлея) и «выкл».
+const STEAM_VALUES: [(&str, &[&str], &str, &str); 5] = [
+    (r"config\localconfig.vdf", &["UserLocalConfigStore", "system", "EnableGameOverlay"], "0", "1"),
+    (r"config\localconfig.vdf", &["UserLocalConfigStore", "system", "InGameOverlayScreenshotNotification"], "0", "1"),
+    (r"config\localconfig.vdf", &["UserLocalConfigStore", "system", "InGameOverlayScreenshotPlaySound"], "0", "1"),
+    (r"config\localconfig.vdf", &["UserLocalConfigStore", "streaming_v2", "EnableStreaming"], "0", "1"),
+    (r"7\remote\sharedconfig.vdf", &["UserRoamingConfigStore", "DisableToastsInGame"], "1", "0"),
+];
+
+/// Steam перезаписывает настройки при выходе, поэтому перед правкой его нужно закрыть.
+fn stop_steam(e: &mut Engine, s: &Sys) -> Res {
+    if e.mode() == crate::engine::Mode::Test || !crate::process_running("steam.exe") {
+        return Ok(());
+    }
+    if let Some(exe) = s.steam.as_ref().map(|p| p.join("steam.exe")) {
+        e.start_program(&exe, &["-shutdown"])?;
+    }
+    let started = std::time::Instant::now();
+    while crate::process_running("steam.exe") && started.elapsed().as_secs() < 20 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    e.kill(&["steam.exe", "steamwebhelper.exe"])
+}
+
+fn steam_files(e: &mut Engine, s: &Sys, on: bool) -> Res {
+    stop_steam(e, s)?;
+    for user in s.steam_users() {
+        let mut files: Vec<&str> = STEAM_VALUES.iter().map(|v| v.0).collect();
+        files.dedup();
+        for file in files {
+            let path = user.join(file);
+            let Some(mut doc) = Vdf::read(&path) else { continue };
+            let mut changed = false;
+            for (_, key, yes, no) in STEAM_VALUES.iter().filter(|v| v.0 == file) {
+                changed |= doc.set(key, if on { yes } else { no });
+            }
+            if changed {
+                e.write_file(&path, doc.text())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn steam_overlay_off(s: &Sys) -> Option<bool> {
+    let user = s.steam_users().into_iter().next()?;
+    let doc = Vdf::read(&user.join(r"config\localconfig.vdf"))?;
+    Some(doc.get(STEAM_VALUES[0].1).as_deref() == Some("0"))
+}
+
+const STEAM_REG: [&str; 5] = ["GPUAccelWebViewsV3", "GPUAccelWebViewsV2", "GPUAccelWebViews", "SmoothScrollWebViews", "H264HWAccel"];
+
+/// Пункты, которые идут после настроек CS2.
+pub fn more() -> Vec<Tweak> {
+    let t = |id, title| Tweak::new(Section::Game, id, title);
+    vec![
+        Tweak {
+            summary: "Ультра-низкая задержка, максимальная производительность, без V-Sync",
+            details: "Импортирует проверенный профиль автора LLC через NVIDIA Profile Inspector: режим низкой \
+                      задержки «Ультра», «Предпочтителен режим максимальной производительности», фильтрация текстур \
+                      «Высокая производительность», Threaded optimization, V-Sync и G-SYNC выключены, rBAR принудительно, \
+                      кэш шейдеров без ограничения. Перед импортом сохраняется копия базы профилей драйвера — откат \
+                      вернёт её. Profile Inspector скачивается в «Приложения и службы» → «Скачивание программ».",
+            impact: Impact::High,
+            needs: &[Need::Nvidia],
+            apply: Some(|e, _, _| import_nvidia_profile(e)),
+            revert: Some(|e, _, rec| restore_nvidia_profile(e, rec)),
+            status: Some(|e, _| Status::by_record(e, "game.nvidia", "профиль LLC")),
+            note: Some(|e, _| Some(if npi_path(e).is_file() { "NVIDIA Profile Inspector скачан.".into() } else { "NVIDIA Profile Inspector ещё не скачан.".into() })),
+            ..t("game.nvidia", "Профиль драйвера NVIDIA (LLC)")
+        },
         Tweak {
             summary: "Видеокарта не сбрасывает частоты, даже на рабочем столе",
             details: "На сотнях FPS видеокарта загружена слабо, сбрасывает частоты и тратит время на их подъём. Твик \
@@ -215,20 +428,55 @@ pub fn tweaks() -> Vec<Tweak> {
                       для тех, кому мало режима «Максимальная производительность» в драйвере.",
             needs: &[Need::Nvidia],
             reboot: true,
-            dynamic: Some(|e, _| sys::nvidia_keys(e).into_iter().map(|k| reg(k, "DisableDynamicPstate", 1)).collect()),
+            dynamic: Some(|e, _, _| sys::nvidia_keys(e).into_iter().map(|k| reg(k, "DisableDynamicPstate", 1)).collect()),
             note: Some(|_, s| s.laptop.then(|| "Это ноутбук: видеокарта перестанет засыпать и будет разряжать батарею. Не рекомендуется.".into())),
             ..t("game.nvidia.pstate", "NVIDIA: всегда максимальные частоты")
+        },
+        Tweak {
+            summary: "Без оверлея, Remote Play и всплывающих окон во время игры",
+            details: "Во всех профилях Steam выключает внутриигровой оверлей, звук и уведомления скриншотов, Remote Play \
+                      и уведомления во время игры; в самом клиенте — ускорение веб-страниц на видеокарте и плавную \
+                      прокрутку. Меняются только эти ключи: библиотека, облако и параметры запуска не трогаются. Steam \
+                      закрывается перед изменением, иначе он перезапишет настройки при выходе.",
+            needs: &[Need::Steam],
+            entries: STEAM_REG.iter().map(|n| reg(STEAM, *n, 0)).collect(),
+            apply: Some(|e, s, _| steam_files(e, s, true)),
+            revert: Some(|e, s, _| steam_files(e, s, false)),
+            revert_default: Some(|e, s| steam_files(e, s, false)),
+            status: Some(|e, s| {
+                let reg_ok = STEAM_REG.iter().all(|n| e.reg_u32(STEAM, n) == Some(0));
+                match (reg_ok, steam_overlay_off(s)) {
+                    (true, None | Some(true)) => Status::new(State::Applied, "применено"),
+                    (false, None | Some(false)) => Status::new(State::Default, "по умолчанию"),
+                    _ => Status::new(State::Partial, "частично"),
+                }
+            }),
+            ..t("game.steam", "Steam без оверлея и уведомлений")
+        },
+        Tweak {
+            kind: Kind::Page(Tool::Play),
+            impact: Impact::Medium,
+            summary: "Проверка сети, сглаживание потерь, пауза фона и отчёт после матча",
+            details: "Перед игрой проверяет сеть и подбирает «Буферизацию для сглаживания потерь» (cl_net_buffer_ticks). \
+                      На время матча ставит на паузу фоновые службы, по желанию выключает поиск сетей Wi-Fi и простой \
+                      процессора. Во время игры пишет «чёрный ящик»: потери до роутера, провайдера и Valve, частоту \
+                      процессора, температуру видеокарты, память. После выхода из игры всё возвращается, а вы видите, \
+                      в какие минуты было плохо и почему.",
+            needs: &[Need::Cs2],
+            revert: Some(crate::tools::play::restore),
+            status: Some(|e, _| match () {
+                () if crate::tools::play::session_pending(e) => Status::new(State::Partial, "сеанс не завершён"),
+                () if e.record("tool.play").is_some() => Status::new(State::Info, "сглаживание задано"),
+                () => Status::new(State::Info, "инструмент"),
+            }),
+            ..t("tool.play", "Запуск CS2 с проверкой и «чёрным ящиком»")
         },
     ]
 }
 
-/// Веб-помощники, которые живут весь сеанс.
-const BACKGROUND: [&str; 6] =
-    ["steamwebhelper.exe", "msedgewebview2.exe", "EpicWebHelper.exe", "OneDrive.exe", "PhoneExperienceHost.exe", "Widgets.exe"];
-
 #[cfg(test)]
 mod tests {
-    use super::dx_setting;
+    use super::*;
 
     #[test]
     fn dx_string_keeps_other_settings() {
@@ -236,5 +484,12 @@ mod tests {
         assert_eq!(dx_setting(cur, "SwapEffectUpgradeEnable", Some("0")), "VRROptimizeEnable=0;SwapEffectUpgradeEnable=0;");
         assert_eq!(dx_setting(cur, "SwapEffectUpgradeEnable", None), "VRROptimizeEnable=0;");
         assert_eq!(dx_setting("SwapEffectUpgradeEnable=1;", "SwapEffectUpgradeEnable", None), "");
+    }
+
+    #[test]
+    fn nvidia_profile_is_complete() {
+        let xml = nvidia_profile_xml();
+        assert_eq!(xml.matches("<ProfileSetting>").count(), 43);
+        assert!(xml.contains("<SettingID>983295</SettingID><SettingValue>AAAAQAAAAAA=</SettingValue><ValueType>Binary</ValueType>"));
     }
 }

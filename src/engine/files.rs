@@ -83,11 +83,94 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn copy_file(&mut self, from: &Path, to: &Path) -> Res {
+    /// Возвращает файл из копии (базу профилей NVIDIA, файлы игры).
+    pub fn copy_file(&mut self, from: &Path, to: &Path) -> Res {
+        if self.mode == Mode::Test {
+            self.calls.push(format!("COPY {} -> {}", from.display(), to.display()));
+            return std::fs::copy(from, to).map(drop).or(Ok(()));
+        }
         self.assert_writable(&to.display().to_string())?;
         std::fs::copy(from, to).map_err(|e| format!("Не удалось восстановить {}: {e}", to.display()))?;
         self.log(Level::Change, format!("Восстановлен файл {}", to.display()));
         Ok(())
+    }
+
+    /// Удаляет файл или папку целиком (остатки удалённых программ). Отсутствие — не ошибка.
+    pub fn remove_path(&mut self, path: &Path) -> Res {
+        if !path.exists() {
+            return Ok(());
+        }
+        let shown = path.display().to_string();
+        if self.mode == Mode::Test {
+            self.calls.push(format!("REMOVE {shown}"));
+            return Ok(());
+        }
+        self.assert_writable(&shown)?;
+        let r = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+        r.map_err(|e| format!("Не удалось удалить {shown}: {e}"))?;
+        self.log(Level::Change, format!("Удалено: {shown}"));
+        Ok(())
+    }
+
+    pub fn create_dir(&mut self, path: &Path) -> Res {
+        if self.mode == Mode::Test {
+            self.calls.push(format!("MKDIR {}", path.display()));
+            return Ok(());
+        }
+        self.assert_writable(&path.display().to_string())?;
+        std::fs::create_dir_all(path).map_err(|e| format!("Не удалось создать {}: {e}", path.display()))
+    }
+
+    /// Временный файл для внешней программы (профиль NVIDIA). Удаляется вызывающим.
+    pub fn write_temp(&mut self, name: &str, bytes: &[u8]) -> Res<PathBuf> {
+        let path = std::env::temp_dir().join(name);
+        if self.mode == Mode::Test {
+            self.calls.push(format!("TEMP {name}"));
+            return Ok(path);
+        }
+        self.assert_writable(name)?;
+        std::fs::write(&path, bytes).map_err(|e| format!("Не удалось создать {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
+    /// Папка собственных данных программы: история проверок сети, журналы матчей.
+    /// Хранится у пользователя (%LOCALAPPDATA%), а не в системе, поэтому пишется в любом режиме.
+    pub fn own_dir(&self) -> PathBuf {
+        match self.mode {
+            Mode::Test => self.data_dir.join("own"),
+            _ => std::env::var_os("LOCALAPPDATA").map_or_else(|| self.data_dir.clone(), PathBuf::from).join("KazumaOptimizer"),
+        }
+    }
+
+    pub fn read_own(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.own_dir().join(name)).ok().map(|t| t.trim_start_matches('\u{feff}').to_string())
+    }
+
+    pub fn save_own(&self, name: &str, text: &str) -> Res {
+        let path = self.own_dir().join(name);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("Нет доступа к папке {}: {e}", dir.display()))?;
+        }
+        std::fs::write(&path, text).map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))
+    }
+
+    /// Дописывает строку в свой файл (история проверок).
+    pub fn append_own(&self, name: &str, line: &str) -> Res {
+        use std::io::Write;
+        let path = self.own_dir().join(name);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("Нет доступа к папке {}: {e}", dir.display()))?;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(line.as_bytes()))
+            .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))
+    }
+
+    pub fn remove_own(&self, name: &str) {
+        let _ = std::fs::remove_file(self.own_dir().join(name));
     }
 
     pub fn hosts_path(&self) -> PathBuf {

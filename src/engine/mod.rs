@@ -4,6 +4,7 @@
 //! затем один раз сохраняет исходное состояние в запись текущего твика и лишь потом пишет.
 
 mod files;
+pub mod power;
 mod process;
 mod registry;
 pub mod state;
@@ -11,7 +12,7 @@ pub mod system;
 pub mod value;
 
 pub(crate) use process::system_root;
-pub use process::{Output, READ_ONLY_COMMANDS};
+pub use process::{Output, READ_ONLY_COMMANDS, relaunch_as_admin};
 pub use registry::RegPath;
 pub use value::RegData;
 
@@ -62,7 +63,7 @@ pub struct Engine {
     sandbox: String,
     state: State,
     ctx: Option<Record>,
-    bcd_cache: Option<BTreeMap<String, String>>,
+    bcd_cache: std::cell::RefCell<Option<BTreeMap<String, String>>>,
     sink: Option<Sink>,
     pub reboot_needed: bool,
     pub explorer_pending: bool,
@@ -83,11 +84,11 @@ impl Engine {
         let state = State::load(&data_dir.join("state.json"), mode != Mode::ReadOnly);
         Ok(Self {
             mode,
-            sandbox: registry::new_sandbox(),
+            sandbox: registry::new_sandbox(mode == Mode::Test),
             state,
             data_dir,
             ctx: None,
-            bcd_cache: None,
+            bcd_cache: std::cell::RefCell::new(None),
             sink: None,
             reboot_needed: false,
             explorer_pending: false,
