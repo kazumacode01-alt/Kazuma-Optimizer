@@ -1,0 +1,144 @@
+//! Файлы: резервные копии, запись и блок в hosts.
+
+use super::state::FileBackup;
+use super::{Engine, Level, Mode, Res, process, system};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+fn block_begin(name: &str) -> String {
+    format!("# >>> KazumaOptimizer: {name}")
+}
+
+fn block_end(name: &str) -> String {
+    format!("# <<< KazumaOptimizer: {name}")
+}
+
+/// Запись «0.0.0.0 домен», которую добавляла версия 1.x вне блока.
+fn is_old_entry(line: &str, domains: &[&str]) -> bool {
+    let mut p = line.split_whitespace();
+    p.next() == Some("0.0.0.0") && p.next().is_some_and(|d| domains.contains(&d)) && p.next().is_none()
+}
+
+/// Строки hosts без нашего блока. Без закрывающей метки блок считается повреждённым:
+/// тогда убираются только наши записи, а чужие строки ниже остаются.
+fn without_block<'a>(text: &'a str, name: &str, domains: &[&str]) -> Vec<&'a str> {
+    let (begin, end) = (block_begin(name), block_end(name));
+    let closed = text.lines().any(|l| l == end);
+    let mut skip = false;
+    let mut out = vec![];
+    for l in text.lines() {
+        if l == begin {
+            skip = closed;
+        } else if l == end {
+            skip = false;
+        } else if !skip && l != "# [Telemetry Block]" && !is_old_entry(l, domains) {
+            out.push(l);
+        }
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out
+}
+
+impl Engine {
+    /// Копия файла перед первым изменением. `restore` — вернуть файл целиком при откате.
+    pub fn backup_file(&mut self, path: &Path, restore: bool) -> Res {
+        let shown = path.display().to_string();
+        self.assert_writable(&shown)?;
+        let new = self.ctx.as_ref().filter(|c| c.files.iter().all(|f| f.path != shown));
+        let Some(id) = new.map(|c| c.id.clone()) else { return Ok(()) };
+        if !path.exists() {
+            return Ok(());
+        }
+        let folder = id.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_");
+        let dir = self.data_dir.join("Backup").join(folder);
+        let mut h = DefaultHasher::new();
+        shown.to_lowercase().hash(&mut h);
+        let leaf = path.file_name().unwrap_or_default().to_string_lossy();
+        let stamp = system::local_time().replace(['-', ':'], "").replace('T', "-");
+        let dest = dir.join(format!("{stamp}_{:08x}_{leaf}", h.finish() as u32));
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::copy(path, &dest))
+            .map_err(|e| format!("Не удалось сохранить копию {shown}: {e}"))?;
+        self.log(Level::Change, format!("Резервная копия {shown}"));
+        if let Some(c) = &mut self.ctx {
+            c.files.push(FileBackup { path: shown, backup: dest.display().to_string(), restore });
+        }
+        Ok(())
+    }
+
+    /// Пишет файл пользователя (настройки Steam, CS2), сохранив копию. Через временный файл:
+    /// при сбое питания останется либо старое содержимое, либо новое.
+    pub fn write_file(&mut self, path: &Path, text: &str) -> Res {
+        self.backup_file(path, false)?;
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".kztmp");
+        let tmp = PathBuf::from(tmp);
+        std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Не удалось записать {}: {e}", path.display())
+        })?;
+        self.log(Level::Change, format!("FILE {}", path.display()));
+        Ok(())
+    }
+
+    pub(super) fn copy_file(&mut self, from: &Path, to: &Path) -> Res {
+        self.assert_writable(&to.display().to_string())?;
+        std::fs::copy(from, to).map_err(|e| format!("Не удалось восстановить {}: {e}", to.display()))?;
+        self.log(Level::Change, format!("Восстановлен файл {}", to.display()));
+        Ok(())
+    }
+
+    pub fn hosts_path(&self) -> PathBuf {
+        match self.mode {
+            Mode::Test => self.data_dir.join("hosts.test"),
+            _ => process::system_root().join(r"System32\drivers\etc\hosts"),
+        }
+    }
+
+    /// Если файл не в UTF-8 (комментарии в cp1251), он не меняется: терять чужие строки нельзя.
+    fn read_hosts(&self) -> Res<String> {
+        match std::fs::read(self.hosts_path()) {
+            Ok(b) => String::from_utf8(b).map_err(|_| "Файл hosts не в UTF-8 — не изменён, чтобы не испортить чужие записи".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(format!("Не удалось прочитать hosts: {e}")),
+        }
+    }
+
+    fn write_hosts(&mut self, lines: &[&str], what: &str) -> Res {
+        let mut text = lines.join("\r\n");
+        if !text.is_empty() {
+            text.push_str("\r\n");
+        }
+        std::fs::write(self.hosts_path(), text).map_err(|e| format!("Не удалось записать hosts: {e}"))?;
+        self.log(Level::Change, what);
+        Ok(())
+    }
+
+    pub fn set_hosts_block(&mut self, name: &str, domains: &[&str]) -> Res {
+        self.assert_writable("hosts")?;
+        let text = self.read_hosts()?;
+        let (begin, end) = (block_begin(name), block_end(name));
+        let entries: Vec<String> = domains.iter().map(|d| format!("0.0.0.0 {d}")).collect();
+        let mut lines = without_block(&text, name, domains);
+        lines.extend(["", &begin]);
+        lines.extend(entries.iter().map(String::as_str));
+        lines.push(&end);
+        self.write_hosts(&lines, &format!("hosts: блок {name}"))
+    }
+
+    pub fn remove_hosts_block(&mut self, name: &str, domains: &[&str]) -> Res {
+        self.assert_writable("hosts")?;
+        let text = self.read_hosts()?;
+        let lines = without_block(&text, name, domains);
+        if lines.len() == text.lines().count() {
+            return Ok(());
+        }
+        self.write_hosts(&lines, &format!("hosts: удаление блока {name}"))
+    }
+
+    pub fn has_hosts_block(&self, name: &str) -> bool {
+        self.read_hosts().is_ok_and(|t| t.lines().any(|l| l == block_begin(name)))
+    }
+}

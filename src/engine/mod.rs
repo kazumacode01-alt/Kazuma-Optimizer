@@ -1,0 +1,269 @@
+//! Ядро: режимы работы, журнал, резервные копии и ВСЕ примитивы изменения системы.
+//!
+//! Остальной код меняет систему только методами `Engine`. Каждый метод сначала проверяет режим,
+//! затем один раз сохраняет исходное состояние в запись текущего твика и лишь потом пишет.
+
+mod files;
+mod process;
+mod registry;
+pub mod state;
+pub mod system;
+pub mod value;
+
+pub use process::{Output, READ_ONLY_COMMANDS};
+pub use registry::RegPath;
+pub use value::RegData;
+
+use serde_json::Value;
+use state::{Record, State};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+/// Ошибка — готовый текст для пользователя.
+pub type Res<T = ()> = Result<T, String>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Обычная работа.
+    Live,
+    /// Любая запись — ошибка; внешние команды — только из списка чтения.
+    ReadOnly,
+    /// Реестр перенаправлен в песочницу HKCU, внешние команды только записываются.
+    Test,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Ok,
+    Warn,
+    Error,
+    Change,
+}
+
+impl Level {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Ok => "OK",
+            Self::Warn => "WARN",
+            Self::Error => "ERR",
+            Self::Change => "ACT",
+        }
+    }
+}
+
+type Sink = Box<dyn FnMut(Level, &str) + Send>;
+
+pub struct Engine {
+    mode: Mode,
+    data_dir: PathBuf,
+    sandbox: String,
+    state: State,
+    ctx: Option<Record>,
+    bcd_cache: Option<BTreeMap<String, String>>,
+    sink: Option<Sink>,
+    pub reboot_needed: bool,
+    pub explorer_pending: bool,
+    /// Режим Test: какие команды и действия были бы выполнены.
+    pub calls: Vec<String>,
+    /// Режим Test: ответы на команды и состояние задач («task:\путь»).
+    pub fakes: HashMap<String, String>,
+}
+
+impl Engine {
+    pub fn new(mode: Mode, data_dir: impl Into<PathBuf>) -> Res<Self> {
+        let data_dir = data_dir.into();
+        if mode != Mode::ReadOnly {
+            for d in [data_dir.clone(), data_dir.join("Logs"), data_dir.join("Backup")] {
+                std::fs::create_dir_all(&d).map_err(|e| format!("Нет доступа к папке {}: {e}", d.display()))?;
+            }
+        }
+        let state = State::load(&data_dir.join("state.json"), mode != Mode::ReadOnly);
+        Ok(Self {
+            mode,
+            sandbox: registry::new_sandbox(),
+            state,
+            data_dir,
+            ctx: None,
+            bcd_cache: None,
+            sink: None,
+            reboot_needed: false,
+            explorer_pending: false,
+            calls: vec![],
+            fakes: HashMap::new(),
+        })
+    }
+
+    /// %ProgramData%\KazumaOptimizer — общая для всех версий и папок установки.
+    pub fn default_data_dir() -> PathBuf {
+        PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join("KazumaOptimizer")
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Куда, кроме файла, отправлять строки журнала (окно выполнения в интерфейсе).
+    pub fn set_sink(&mut self, sink: Option<Sink>) {
+        self.sink = sink;
+    }
+
+    pub fn log(&mut self, level: Level, message: impl AsRef<str>) {
+        let message = message.as_ref();
+        if let Some(s) = &mut self.sink {
+            s(level, message);
+        }
+        if self.mode == Mode::ReadOnly {
+            return;
+        }
+        let now = system::local_time();
+        let file = self.data_dir.join("Logs").join(format!("{}.log", &now[..10]));
+        let line = format!("{} [{}] {message}\r\n", now.replace('T', " "), level.tag());
+        use std::io::Write;
+        // Журнал не должен мешать работе: если диск недоступен, твик всё равно применяется
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| f.write_all(line.as_bytes()));
+    }
+
+    pub(crate) fn assert_writable(&self, what: &str) -> Res {
+        match self.mode {
+            Mode::ReadOnly => Err(format!("Режим «только чтение»: изменение запрещено ({what})")),
+            _ => Ok(()),
+        }
+    }
+
+    // ----- Записи о применённых твиках -----
+
+    pub fn record(&self, id: &str) -> Option<&Record> {
+        self.state.records.get(id)
+    }
+
+    pub fn records(&self) -> impl Iterator<Item = &Record> {
+        self.state.records.values()
+    }
+
+    /// Начинает изменение твика. Исходные значения, сохранённые раньше, не перезаписываются.
+    pub fn begin(&mut self, id: &str, title: &str) {
+        let mut rec = self.state.records.get(id).cloned().unwrap_or_default();
+        rec.id = id.into();
+        rec.title = title.into();
+        self.ctx = Some(rec);
+    }
+
+    /// Завершает изменение. Запись сохраняется и после ошибки: часть значений уже могла измениться.
+    pub fn finish(&mut self, choice: Option<&str>, ok: bool, keep: bool) -> Res {
+        let Some(mut rec) = self.ctx.take() else { return Ok(()) };
+        if ok {
+            rec.choice = choice.map(String::from);
+            rec.applied_at = Some(system::local_time());
+        }
+        if keep && self.mode != Mode::ReadOnly {
+            self.state.records.insert(rec.id.clone(), rec);
+            self.save_state()?;
+        }
+        Ok(())
+    }
+
+    /// Данные твика для собственного отката. Первое значение не перезаписывается.
+    pub fn set_data(&mut self, key: &str, value: Value) {
+        if let Some(r) = &mut self.ctx {
+            r.data.entry(key).or_insert(value);
+        }
+    }
+
+    /// Прямой доступ к данным твика, когда их нужно дополнять при повторном применении.
+    pub fn data_mut(&mut self, key: &str) -> Option<&mut Value> {
+        self.ctx.as_mut().map(|r| r.data.entry(key).or_insert(Value::Null))
+    }
+
+    pub fn flag(&self, name: &str) -> Option<&Value> {
+        self.state.flags.get(name)
+    }
+
+    pub fn set_flag(&mut self, name: &str, value: Option<Value>) -> Res {
+        self.assert_writable(&format!("флаг {name}"))?;
+        match value {
+            Some(v) => self.state.flags.insert(name.into(), v),
+            None => self.state.flags.remove(name),
+        };
+        self.save_state()
+    }
+
+    fn save_state(&self) -> Res {
+        if self.mode == Mode::ReadOnly {
+            return Ok(());
+        }
+        self.state.save(&self.data_dir.join("state.json"))
+    }
+
+    /// Возвращает всё, что сохранено в записи твика, в обратном порядке.
+    ///
+    /// Запись удаляется, только если восстановлено всё. Иначе в ней остаётся невосстановленное,
+    /// и откат можно повторить. `own` — собственный откат твика (файлы Steam, устройства и т. п.).
+    pub fn restore(&mut self, id: &str, own: impl FnOnce(&mut Self, &Record) -> Res) -> Res {
+        let Some(rec) = self.state.records.get(id).cloned() else { return Ok(()) };
+        self.assert_writable(&rec.title)?;
+        self.ctx = None;
+        let mut left = Record { registry: vec![], deleted_keys: vec![], ..rec.clone() };
+        let mut errors = vec![];
+
+        for b in rec.registry.iter().rev() {
+            if let Err(e) = self.restore_value(b) {
+                errors.push(e);
+                left.registry.insert(0, b.clone());
+            }
+        }
+        for d in &rec.deleted_keys {
+            if let Err(e) = self.import_tree(&d.path, &d.tree) {
+                errors.push(e);
+                left.deleted_keys.push(d.clone());
+            }
+        }
+        for k in &rec.created_keys {
+            if let Err(e) = self.delete_key_if_empty(k) {
+                self.log(Level::Warn, format!("Пустой раздел {k} не удалён: {e}"));
+            }
+        }
+        for s in &rec.services {
+            if let Err(e) = self.restore_service(s) {
+                errors.push(format!("служба {}: {e}", s.name));
+            }
+        }
+        for b in &rec.bcd {
+            if let Err(e) = self.restore_bcd(b) {
+                errors.push(format!("загрузчик {}: {e}", b.name));
+            }
+        }
+        for t in &rec.tasks {
+            if let Err(e) = self.change_task(&t.path, t.enabled) {
+                errors.push(format!("задача {}: {e}", t.path));
+            }
+        }
+        for f in rec.files.iter().filter(|f| f.restore) {
+            if let Err(e) = self.copy_file(Path::new(&f.backup), Path::new(&f.path)) {
+                errors.push(e);
+            }
+        }
+        if let Err(e) = own(self, &rec) {
+            errors.push(e);
+        }
+
+        if errors.is_empty() {
+            self.state.records.remove(id);
+            return self.save_state();
+        }
+        for e in &errors {
+            self.log(Level::Warn, format!("Не восстановлено — {e}"));
+        }
+        self.state.records.insert(id.into(), left);
+        self.save_state()?;
+        Err(format!("Восстановлено не всё ({}): {}", errors.len(), errors[0]))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

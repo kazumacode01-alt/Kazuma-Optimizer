@@ -13,3 +13,6 @@ Scripts/device_settings_backup.json
 *.tmp
 *.bak
 Thumbs.db
+
+# Сборка Rust
+target/

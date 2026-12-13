@@ -1,0 +1,31 @@
+[package]
+name = "kazuma-optimizer"
+version = "3.0.0"
+edition = "2024"
+publish = false
+description = "Kazuma Optimizer — настройка Windows под CS2"
+
+[lib]
+name = "kazuma"
+path = "src/lib.rs"
+
+[[bin]]
+name = "KazumaOptimizer"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_SystemInformation",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
