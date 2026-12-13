@@ -1,10 +1,6 @@
 # Скачанные программы
 MyProgramsEXE/
 
-# Артефакты Device Tweaker (содержат ID оборудования)
-Scripts/logs/
-Scripts/device_settings_backup.json
-
 # Личные файлы Steam никогда не коммитить
 *.vdf
 *.acf
@@ -16,3 +12,7 @@ Thumbs.db
 
 # Сборка Rust
 target/
+
+# Журналы Device Tweaker версии 2.x (содержат ID оборудования) — могли остаться в старых копиях
+Scripts/logs/
+Scripts/device_settings_backup.json

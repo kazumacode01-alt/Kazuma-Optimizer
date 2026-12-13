@@ -1,0 +1,52 @@
+# Сборка KazumaOptimizer.exe: проверки, тесты и exe. Тег vX.Y.Z — выпуск с exe для bootstrap.ps1.
+name: Сборка
+
+on:
+  push:
+    branches: [main, rust-3.0]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Цепочка GNU: dlltool и windres из binutils, Visual Studio не нужна
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-binutils
+          path-type: inherit
+
+      - name: binutils в PATH
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_PATH -Value "${{ runner.temp }}\msys64\ucrt64\bin"
+
+      - name: Rust из rust-toolchain.toml
+        run: rustup show
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Тесты
+        run: cargo test
+
+      - name: Сборка exe
+        run: cargo build --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KazumaOptimizer
+          path: target/release/KazumaOptimizer.exe
+
+      - name: Выпуск
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/release/KazumaOptimizer.exe
+          generate_release_notes: true

@@ -1,61 +1,49 @@
-# Установщик Kazuma Optimizer.
-# Запуск (PowerShell от имени администратора):
+# Установщик Kazuma Optimizer 3.
+# Запуск (PowerShell):
 #   irm https://raw.githubusercontent.com/kazumacode01-alt/Kazuma-Optimizer/main/bootstrap.ps1 | iex
+# Скачивает готовый KazumaOptimizer.exe из последнего выпуска на GitHub в папку на Рабочем столе.
 # Файл намеренно в UTF-8 БЕЗ BOM: при irm | iex текст уже декодирован как UTF-8.
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$repoUrl = 'https://github.com/kazumacode01-alt/Kazuma-Optimizer/archive/refs/heads/main.zip'
+$exeUrl = 'https://github.com/kazumacode01-alt/Kazuma-Optimizer/releases/latest/download/KazumaOptimizer.exe'
 $desktop = [Environment]::GetFolderPath([Environment+SpecialFolder]::Desktop)
+$folder = Join-Path $desktop 'Kazuma_Optimizer'
+$exe = Join-Path $folder 'KazumaOptimizer.exe'
+$tmp = Join-Path $env:TEMP 'KazumaOptimizer.download.exe'
 
-# Следующий свободный номер папки: Kazuma_Optimizer(1), Kazuma_Optimizer(2), ...
-$highest = 0
-foreach ($folder in (Get-ChildItem -LiteralPath $desktop -Directory -Filter 'Kazuma_Optimizer(*)' -ErrorAction SilentlyContinue)) {
-    if ($folder.Name -match '^Kazuma_Optimizer\((\d+)\)$') { $highest = [Math]::Max($highest, [int]$Matches[1]) }
+# Новая версия заменяет старую: скачанные программы (MyProgramsEXE) и резервные копии
+# (C:\ProgramData\KazumaOptimizer) остаются на месте
+if (Get-Process KazumaOptimizer -ErrorAction SilentlyContinue) {
+    Write-Host 'Закройте Kazuma Optimizer и запустите установку ещё раз.' -ForegroundColor Red
+    return
 }
-$folderName = "Kazuma_Optimizer($($highest + 1))"
-$finalFolder = Join-Path $desktop $folderName
-
-$tempDir = Join-Path $env:TEMP 'KazumaOptimizerSetup'
-$zipFile = Join-Path $env:TEMP 'KazumaOptimizer.zip'
-Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
 
 Write-Host 'Скачивание Kazuma Optimizer...' -ForegroundColor Yellow
 try {
-    Invoke-WebRequest -Uri $repoUrl -OutFile $zipFile -UseBasicParsing
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    Invoke-WebRequest -Uri $exeUrl -OutFile $tmp -UseBasicParsing
 } catch {
-    Write-Host "Не удалось скачать архив: $($_.Exception.Message)" -ForegroundColor Red
-    pause; return
+    Write-Host "Не удалось скачать: $($_.Exception.Message)" -ForegroundColor Red
+    return
 }
 
-Write-Host 'Распаковка...' -ForegroundColor Yellow
-try {
-    Expand-Archive -LiteralPath $zipFile -DestinationPath $tempDir -Force
-} catch {
-    Write-Host "Ошибка при распаковке: $($_.Exception.Message)" -ForegroundColor Red
-    pause; return
+# Защита от страницы с ошибкой вместо программы
+$head = [byte[]]::new(2)
+$stream = [System.IO.File]::OpenRead($tmp)
+[void]$stream.Read($head, 0, 2)
+$stream.Close()
+if ($head[0] -ne 0x4D -or $head[1] -ne 0x5A) {
+    Write-Host 'Скачанный файл — не программа. Попробуйте позже.' -ForegroundColor Red
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    return
 }
 
-$extracted = Get-ChildItem -LiteralPath $tempDir -Directory | Select-Object -First 1
-if (-not $extracted) {
-    Write-Host 'Неверная структура архива.' -ForegroundColor Red
-    pause; return
-}
+New-Item -ItemType Directory -Path $folder -Force | Out-Null
+Move-Item -LiteralPath $tmp -Destination $exe -Force
+Unblock-File -LiteralPath $exe -ErrorAction SilentlyContinue
 
-# .bat обязаны иметь окончания CRLF: cmd ищет метки по смещениям в файле
-Get-ChildItem -LiteralPath $extracted.FullName -Recurse -Filter *.bat | ForEach-Object {
-    $text = [System.IO.File]::ReadAllText($_.FullName)
-    $fixed = ($text -replace "`r`n", "`n") -replace "`n", "`r`n"
-    if ($fixed -ne $text) { [System.IO.File]::WriteAllText($_.FullName, $fixed, (New-Object System.Text.UTF8Encoding($false))) }
-}
-Get-ChildItem -LiteralPath $extracted.FullName -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
-
-Move-Item -LiteralPath $extracted.FullName -Destination $finalFolder -Force
-Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
-
-Write-Host "Готово: на Рабочем столе создана папка $folderName" -ForegroundColor Green
-Write-Host 'Запустите Start.bat (права администратора будут запрошены автоматически).' -ForegroundColor Green
-Start-Process explorer.exe -ArgumentList ('"' + $finalFolder + '"')
+Write-Host "Готово: $exe" -ForegroundColor Green
+Write-Host 'Запускаю. Права администратора программа попросит сама.' -ForegroundColor Green
+Start-Process -FilePath $exe
