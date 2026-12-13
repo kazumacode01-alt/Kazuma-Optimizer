@@ -180,6 +180,12 @@ impl Engine {
         self.ctx.as_mut().map(|r| r.data.entry(key).or_insert(Value::Null))
     }
 
+    /// Данные текущего твика для одного файла: `data[key][item]`.
+    pub fn record_data(&self, key: &str, item: &str) -> serde_json::Map<String, Value> {
+        let data = self.ctx.as_ref().and_then(|r| r.data.get(key)?.get(item)?.as_object());
+        data.cloned().unwrap_or_default()
+    }
+
     pub fn flag(&self, name: &str) -> Option<&Value> {
         self.state.flags.get(name)
     }

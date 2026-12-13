@@ -4,6 +4,10 @@ use crate::engine::{Engine, Mode};
 use crate::smbios::{self, RamModule};
 use crate::vdf::Vdf;
 use std::path::{Path, PathBuf};
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 
@@ -132,6 +136,27 @@ fn has_battery() -> bool {
     let ok = unsafe { GetSystemPowerStatus(&mut s) } != 0;
     // 128 — батареи нет, 255 — состояние неизвестно
     ok && s.BatteryFlag & 128 == 0
+}
+
+/// Запущена ли программа с таким именем файла.
+pub fn process_running(exe: &str) -> bool {
+    let mut p = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    // SAFETY: снимок закрывается в конце, размер структуры задан, имя внутри неё завершается нулём.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut more = Process32FirstW(snap, &mut p) != 0;
+        let mut found = false;
+        while more && !found {
+            let len = p.szExeFile.iter().position(|c| *c == 0).unwrap_or(p.szExeFile.len());
+            found = String::from_utf16_lossy(&p.szExeFile[..len]).eq_ignore_ascii_case(exe);
+            more = Process32NextW(snap, &mut p) != 0;
+        }
+        CloseHandle(snap);
+        found
+    }
 }
 
 /// Номер драйвера NVIDIA из версии Windows: 32.0.16.2114 → 621.14.
