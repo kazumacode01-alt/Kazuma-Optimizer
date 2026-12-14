@@ -1,6 +1,5 @@
 [package]
 name = "kazuma-optimizer"
-version = "3.0.0"
 edition = "2024"
 publish = false
 description = "Kazuma Optimizer — настройка Windows под CS2"
@@ -15,7 +14,10 @@ name = "KazumaOptimizer"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+# glow — обычное окно с OpenGL; clipboard — системный буфер обмена (копирование отчётов, вставка в поиск)
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+# Окно без OpenGL (безопасный режим): ввод от egui-winit, кадр рисует процессор
+egui-winit = { version = "0.38", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 winreg = "0.56"
@@ -24,6 +26,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_OpenGL",
     "Win32_NetworkManagement_Dns",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

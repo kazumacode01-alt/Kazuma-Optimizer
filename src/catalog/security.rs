@@ -1,7 +1,10 @@
-//! Раздел «Защита и обновления». Здесь производительность покупается ценой защиты.
+//! Раздел «Система и обновления». Режимы Windows, их статус и возврат настроек.
+
+mod legacy;
 
 use super::util::{disable_services, disable_tasks, remove_triggers};
 use super::*;
+use crate::engine::LlcAction;
 use crate::engine::Mode;
 use crate::engine::system::StartType;
 use serde_json::json;
@@ -16,9 +19,11 @@ const BITLOCKER: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\BitLocker";
 const WU: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
 const AU: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
 const LEGACY_AU: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update";
+const UPDATES: &str = "sec.updates";
 
-/// Службы обновлений. WaaSMedicSvc защищена системой: если её не выключить, она со временем вернёт остальные.
+/// Службы Центра обновления, включая службу восстановления WaaSMedicSvc.
 const UPDATE_SERVICES: [&str; 6] = ["wuauserv", "UsoSvc", "WaaSMedicSvc", "uhssvc", "BITS", "DoSvc"];
+const DRIVER_SERVICES: [&str; 2] = ["DsmSvc", "wuqisvc"];
 
 const UPDATE_TASKS: [&str; 15] = [
     r"\Microsoft\Windows\WindowsUpdate\Scheduled Start",
@@ -49,10 +54,6 @@ const DRIVER_TASKS: [&str; 6] = [
 
 const DRIVER_HOSTS: [&str; 2] = ["dmd.metaservices.microsoft.com", "www.dmd.metaservices.microsoft.com"];
 
-/// Скрипты автора LLC из версии 2.x: Защитник и снятие её блокировок. Встроены в программу как есть.
-const DEFENDER_PS1: &str = include_str!("../../assets/llc/Defender.ps1");
-const UPDATES_PS1: &str = include_str!("../../assets/llc/WindowsUpdate.ps1");
-const DRIVERS_PS1: &str = include_str!("../../assets/llc/DriverUpdates.ps1");
 const RUN_ONCE: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce";
 
 /// Перезагрузка в Безопасный режим: запись RunOnce со «*» выполняется и там, поэтому программа
@@ -70,18 +71,6 @@ fn leave_safe_mode(e: &mut Engine) -> Res {
     e.delete_reg(RUN_ONCE, "*KazumaOptimizer")?;
     e.exec("bcdedit", &["/deletevalue", "{current}", "safeboot"])?;
     e.exec_ok("shutdown", &["/r", "/t", "5", "/c", "Kazuma Optimizer: возврат в обычный режим"]).map(drop)
-}
-
-fn defender_script(e: &mut Engine, mode: &str) -> Res {
-    match e.run_script("Defender.ps1", DEFENDER_PS1, &[mode])? {
-        0 => Ok(()),
-        c => Err(format!("Скрипт Защитника завершился с кодом {c}")),
-    }
-}
-
-/// Блокировка драйверов версии 2.x: разделы заперты на запись, снимает её только её скрипт.
-fn old_driver_lock(e: &Engine) -> bool {
-    e.mode() != Mode::Test && e.reg_u32(r"HKLM\SOFTWARE\WUBlocker", "DriverUpdatesLocked") == Some(1)
 }
 
 fn defender_targets(s: &Sys) -> (Vec<String>, Vec<String>) {
@@ -102,13 +91,6 @@ fn defender_targets(s: &Sys) -> (Vec<String>, Vec<String>) {
 
 fn strings(rec: &Record, key: &str) -> Vec<String> {
     rec.data.get(key).map(crate::engine::state::as_list).unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect()
-}
-
-/// Признак полной блокировки версии 2.x (с правами TrustedInstaller): снимает её только её скрипт.
-fn old_full_block(e: &Engine) -> bool {
-    let renamed = crate::engine::system_root().join(r"System32\WaaSMedicSvc.dll.wublocker.bak").exists();
-    let marked = e.key_exists(r"HKLM\SOFTWARE\WUBlocker") && e.reg_str(WU, "WUServer").as_deref() == Some("http://localhost");
-    e.mode() != Mode::Test && e.record("sec.updates").is_none() && (renamed || marked)
 }
 
 fn uac(key: &'static str, label: &'static str, short: &'static str, lua: u32, admin: u32, secure: u32) -> Choice {
@@ -132,123 +114,187 @@ fn vbs_status(e: &Engine, _: &Sys) -> Status {
     }
 }
 
-/// Политики, общие для блокировки и ручного режима.
-fn update_choice(key: &'static str, label: &'static str, short: &'static str, block: bool, manual: bool) -> Choice {
-    let on = |name: &str, v: u32, yes: bool| if yes { reg(if name == "NoAutoUpdate" || name == "AUOptions" || name == "UseWUServer" { AU } else { WU }, name, v) } else { unset(if name == "NoAutoUpdate" || name == "AUOptions" || name == "UseWUServer" { AU } else { WU }, name) };
-    let s = |name: &str, v: &str, yes: bool| if yes { text(WU, name, v) } else { unset(WU, name) };
-    ch(key, label, short).with(vec![
-        on("NoAutoUpdate", 1, block || manual),
-        on("SetAllowOptionalContent", 0, block || manual),
-        on("AUOptions", 1, block),
-        on("UseWUServer", 1, block),
-        on("DisableWindowsUpdateAccess", 1, block),
-        on("SetDisableUXWUAccess", 1, block),
-        s("WUServer", "http://localhost", block),
-        s("WUStatusServer", "http://localhost", block),
-        if block { reg(LEGACY_AU, "AUOptions", 1) } else { unset(LEGACY_AU, "AUOptions") },
-    ])
+/// Отдельный набор прежнего варианта. Ручной режим не должен стирать чужие настройки WSUS.
+fn block_entries() -> Vec<Entry> {
+    vec![
+        reg(AU, "NoAutoUpdate", 1),
+        reg(WU, "SetAllowOptionalContent", 0),
+        reg(AU, "AUOptions", 1),
+        reg(AU, "UseWUServer", 1),
+        reg(WU, "DisableWindowsUpdateAccess", 1),
+        reg(WU, "SetDisableUXWUAccess", 1),
+        text(WU, "WUServer", "http://localhost"),
+        text(WU, "WUStatusServer", "http://localhost"),
+        reg(LEGACY_AU, "AUOptions", 1),
+    ]
 }
 
-/// Возвращает службы и задачи обновлений, если вариант сменили с полной блокировки на более мягкий.
-fn undo_block(e: &mut Engine) -> Res {
-    let Some(rec) = e.record("sec.updates").cloned() else { return Ok(()) };
-    for s in &rec.services {
-        let start = match (s.start, s.delayed) {
-            (2, true) => StartType::AutomaticDelayed,
-            (2, false) => StartType::Automatic,
-            (4, _) => StartType::Disabled,
-            _ => StartType::Manual,
-        };
-        e.set_service_start(&s.name, start)?;
+fn update_access_restricted(e: &Engine) -> bool {
+    e.reg_u32(WU, "DisableWindowsUpdateAccess") == Some(1)
+        || e.reg_u32(WU, "SetDisableUXWUAccess") == Some(1)
+        || e.service("wuauserv").is_some_and(|c| c.start == 4)
+}
+
+/// Число пропущенных изменений сохраняется между запусками.
+fn report_skipped(e: &mut Engine, count: usize) -> Res {
+    if let Some(value) = e.data_mut("SkippedSettings") {
+        *value = json!(count);
     }
-    for t in &rec.tasks {
-        if t.enabled {
-            let _ = e.set_task(&t.path, true);
-        }
+    if count == 0 {
+        Ok(())
+    } else {
+        Err(format!("Применено частично. Пропущено настроек: {count}. Подробности в журнале."))
+    }
+}
+
+fn restrictions_incomplete(e: &Engine, id: &str, services: &[&str]) -> bool {
+    let saved = e.record(id);
+    saved.is_some_and(|r| r.data.get("SkippedSettings").and_then(|n| n.as_u64()).unwrap_or(0) > 0)
+        || services.iter().any(|name| match e.service(name) {
+            Some(cfg) => cfg.start != 4,
+            None => saved.is_some_and(|r| r.services.iter().any(|s| s.name.eq_ignore_ascii_case(name))),
+        })
+}
+
+fn prepare_updates(e: &mut Engine, _: &Sys, choice: Option<&str>) -> Res {
+    legacy::check(legacy::updates(e))?;
+    if choice == Some("block") {
+        return Ok(());
+    }
+    // В старых копиях даже ручной режим мог менять сервер и другие политики.
+    // Сначала возвращаем весь исходный набор, включая триггеры, и лишь потом меняем NoAutoUpdate.
+    if e.record(UPDATES).is_some_and(|r| {
+        !r.services.is_empty() || !r.tasks.is_empty() || !r.deleted_keys.is_empty()
+            || r.registry.iter().any(|b| !b.path.eq_ignore_ascii_case(AU) || !b.name.eq_ignore_ascii_case("NoAutoUpdate"))
+    }) {
+        e.restore(UPDATES, |_, _| Ok(()))?;
+    }
+    if update_access_restricted(e) {
+        return Err("Другие политики или службы блокируют Центр обновления. Режим не изменён.".into());
     }
     Ok(())
 }
 
-fn updates_status(e: &Engine, s: &Sys) -> Status {
-    if old_full_block(e) {
-        return Status::new(State::Applied, "заблокированы версией 2.x");
+fn updates_status(e: &Engine, _: &Sys) -> Status {
+    if let Some(mode) = legacy::updates(e) {
+        return mode.status();
     }
-    let t = tweaks().into_iter().find(|t| t.id == "sec.updates").expect("пункт есть в каталоге");
-    for (key, text) in [("block", "заблокированы"), ("manual", "ручной режим")] {
-        if t.all_entries(e, s, Some(key)).iter().all(|x| x.is_set(e)) {
-            return Status::new(State::Applied, text).with(key);
+    let saved = e.record(UPDATES);
+    let choice = saved.and_then(|r| r.choice.as_deref());
+    if saved.is_some() && choice.is_none() {
+        return Status::new(State::Partial, "применено не всё");
+    }
+    if [WU, AU].iter().any(|k| e.key_present(k) && !e.key_exists(k)) {
+        return Status::new(State::Partial, "нет доступа к политикам");
+    }
+    if block_entries().iter().all(|x| x.is_set(e)) {
+        if choice != Some("block") || restrictions_incomplete(e, UPDATES, &UPDATE_SERVICES) {
+            return Status::new(State::Partial, "блокировка неполная");
         }
+        return Status::new(State::Applied, "блокировка настроена").with("block");
     }
-    Status::new(State::Default, "автоматически").with("auto")
+    if update_access_restricted(e) {
+        return Status::new(State::Partial, "доступ заблокирован");
+    }
+    match (choice, e.reg(AU, "NoAutoUpdate")) {
+        (None | Some("manual"), Some(RegData::Dword(1))) => Status::new(State::Applied, "ручной режим").with("manual"),
+        (None | Some("auto"), Some(RegData::Dword(0)) | None) => Status::new(State::Default, "по умолчанию").with("auto"),
+        _ => Status::new(State::Partial, "настройки изменились"),
+    }
 }
 
 fn driver_entries(e: &Engine, _: &Sys, _: Option<&str>) -> Vec<Entry> {
+    let dsearch = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching";
+    let dpolicy = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DriverSearching";
+    let devinst = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Settings";
+    let mut entries = vec![
+        reg(dsearch, "SearchOrderConfig", 0).or(1),
+        reg(dsearch, "DontSearchWindowsUpdate", 1),
+        reg(dsearch, "DriverUpdateWizardWuSearchEnabled", 0),
+        reg(dpolicy, "SearchOrderConfig", 0),
+        reg(dpolicy, "DontSearchWindowsUpdate", 1),
+        reg(dpolicy, "DontPromptForWindowsUpdate", 1),
+        reg(dpolicy, "DriverUpdateWizardWuSearchEnabled", 0),
+        reg(devinst, "DisableSendGenericDriverNotFoundToWER", 1),
+        reg(devinst, "DisableSendRequestAdditionalSoftwareToWER", 1),
+        reg(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DeviceInstaller", "DisableWuSearch", 1),
+        reg(WU, "ExcludeWUDriversInQualityUpdate", 1),
+        reg(r"HKLM\SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate", 1),
+        reg(r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Device Metadata", "PreventDeviceMetadataFromNetwork", 1),
+        reg(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata", "PreventDeviceMetadataFromNetwork", 1).or(0),
+        reg(LEGACY_AU, "IncludeRecommendedUpdates", 0),
+    ];
     // Разделы MDM PolicyManager часто принадлежат SYSTEM — пишем, только если можно
-    [
+    entries.extend([
         (r"HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings", "ExcludeWUDriversInQualityUpdate"),
         (r"HKLM\SOFTWARE\Microsoft\PolicyManager\current\device\Update", "ExcludeWUDriversInQualityUpdate"),
         (r"HKLM\SOFTWARE\Microsoft\PolicyManager\default\Update\ExcludeWUDriversInQualityUpdate", "value"),
     ]
     .into_iter()
     .filter(|(k, _)| e.mode() == Mode::Test || e.key_writable(k))
-    .map(|(k, n)| reg(k, n, 1))
-    .collect()
+    .map(|(k, n)| reg(k, n, 1)));
+    entries
+}
+
+fn drivers_status(e: &Engine, s: &Sys) -> Status {
+    if let Some(mode) = legacy::drivers(e) {
+        return mode.status();
+    }
+    let st = Status::of_entries(e, &driver_entries(e, s, None));
+    if st.state == State::Applied && (!e.has_hosts_block("drivers") || restrictions_incomplete(e, "sec.drivers", &DRIVER_SERVICES))
+        || st.state == State::Default && e.record("sec.drivers").is_some()
+    {
+        return Status::new(State::Partial, "применено не всё");
+    }
+    st
+}
+
+fn defender_card() -> Tweak {
+    Tweak {
+        kind: Kind::Action,
+        impact: Impact::Medium,
+        // Сводка отчёта Get-MpComputerStatus и типы запуска служб и драйверов антивируса
+        status: Some(|e, s| Status::new(State::Info, crate::health::defender_short(e, s))),
+        lowers_security: true,
+        summary: "Отключение и включение Защитника в безопасном режиме",
+        details: "После перезагрузки программа откроет страницу «Защита и обновления» с командами отключения и \
+                  включения. Скрипт LLC также меняет настройки брандмауэра. Подробный статус служб, компонентов и \
+                  политик Защитника показан на той же странице.",
+        choices: vec![
+            ch("safeboot", "Перезагрузиться в безопасный режим", "перезапуск").rec().only(&[Need::NotSafeMode]),
+            ch("disable", "Отключить Защитник", "отключить").rec().only(&[Need::SafeMode]),
+            ch("enable", "Включить Защитник", "включить").only(&[Need::SafeMode]),
+            ch("normal", "Вернуться к обычной загрузке", "обычный режим").only(&[Need::SafeMode]),
+            ch("open", "Открыть «Безопасность Windows»", "открыть").only(&[Need::NotSafeMode]),
+        ],
+        apply: Some(|e, _, c| match c {
+            Some("safeboot") => enter_safe_mode(e),
+            Some("disable") => e.run_llc(LlcAction::DisableDefender),
+            Some("enable") => e.run_llc(LlcAction::EnableDefender),
+            Some("normal") => leave_safe_mode(e),
+            // Без приложения «Безопасность Windows» ссылка windowsdefender: не открывается — тогда «Параметры»
+            _ => e.open_item("windowsdefender:", None).or_else(|_| e.open_item("ms-settings:windowsdefender", None)),
+        }),
+        ..Tweak::new(Section::Security, "sec.defender", "Защитник Windows")
+    }
 }
 
 pub fn tweaks() -> Vec<Tweak> {
     let t = |id, title| Tweak::new(Section::Security, id, title);
-    let dsearch = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching";
-    let dpolicy = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DriverSearching";
-    let devinst = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Settings";
     vec![
-        Tweak {
-            kind: Kind::Action,
-            lowers_security: true,
-            impact: Impact::Medium,
-            summary: "Отключить или включить обратно через Безопасный режим",
-            details: "Потоки и службы Защитника постоянно тратят процессор: сканирование, облачные проверки, защита в \
-                      реальном времени. Скрипт автора LLC выключает его обратимо, без вырезания из системы, — включить \
-                      можно этим же пунктом. Работает только в Безопасном режиме: программа сама перезагрузит компьютер \
-                      туда и откроется на этом пункте, а после выполнения вернёт обычную загрузку. Отключение выключает \
-                      и брандмауэр. Мягкая альтернатива без перезагрузок — следующий пункт с исключениями.",
-            choices: vec![
-                ch("safeboot", "Перезагрузиться в Безопасный режим", "в Безопасный режим").rec().only(&[Need::NotSafeMode]),
-                ch("disable", "Отключить Защитник", "отключить").rec().only(&[Need::SafeMode]),
-                ch("enable", "Включить Защитник обратно", "включить").only(&[Need::SafeMode]),
-                ch("normal", "Выйти из Безопасного режима и перезагрузиться", "обычный режим").only(&[Need::SafeMode]),
-                ch("open", "Открыть «Безопасность Windows»", "открыть").only(&[Need::NotSafeMode]),
-            ],
-            apply: Some(|e, _, c| match c {
-                Some("safeboot") => enter_safe_mode(e),
-                Some("disable") => defender_script(e, "DISABLE"),
-                Some("enable") => defender_script(e, "ENABLE"),
-                Some("normal") => leave_safe_mode(e),
-                _ => e.open_item("windowsdefender:", None),
-            }),
-            status: Some(|e, s| {
-                let mode = if s.safe_mode { " · Безопасный режим" } else { "" };
-                match e.service("WinDefend") {
-                    None => Status::new(State::Info, "не установлен"),
-                    Some(c) if c.start == 4 => Status::new(State::Info, format!("выключен{mode}")),
-                    Some(_) => Status::new(State::Info, format!("включён{mode}")),
-                }
-            }),
-            ..t("sec.defender", "Защитник Windows")
-        },
+        defender_card(),
         Tweak {
             lowers_security: true,
-            summary: "Антивирус не проверяет игру, Steam и кэш шейдеров",
-            details: "Защитник перестаёт проверять папки библиотек Steam, кэши шейдеров NVIDIA, AMD и DirectX и всё, что \
-                      открывает cs2.exe. Загрузка карт и компиляция шейдеров больше не ждут антивирус. Цена: вредоносный \
-                      файл в этих папках Защитник не заметит — ставьте туда только игры из Steam. Если Защитник \
-                      выключен, пункт не нужен.",
+            summary: "Исключить библиотеки Steam, процесс CS2 и кэш шейдеров",
+            details: "В исключения Защитника добавляются папки steamapps, кэши шейдеров NVIDIA, AMD и DirectX и процесс \
+                      cs2.exe. При откате удаляются добавленные программой исключения.",
             apply: Some(|e, s, _| {
                 let (mut paths, mut procs) = defender_targets(s);
                 if let Some(d) = s.probe.as_ref().and_then(|p| p.defender.as_ref()) {
                     paths.retain(|p| !d.paths.iter().any(|x| x.eq_ignore_ascii_case(p)));
                     procs.retain(|p| !d.processes.iter().any(|x| x.eq_ignore_ascii_case(p)));
                 } else if e.mode() != Mode::Test {
-                    return Err("Защитник выключен или недоступен — исключения не нужны.".into());
+                    return Err("Не удалось получить список исключений Защитника.".into());
                 }
                 if !paths.is_empty() {
                     e.powershell(&format!("Защитник: исключить папки ({})", paths.len()), &format!("Add-MpPreference -ExclusionPath @({}) -ErrorAction Stop", util::ps_list(&paths)))?;
@@ -287,83 +333,60 @@ pub fn tweaks() -> Vec<Tweak> {
             lowers_security: true,
             reboot: true,
             impact: Impact::Medium,
-            summary: "Windows не скачивает и не ставит обновления сама",
-            details: "Полная блокировка: политики направляют Windows Update на несуществующий сервер, службы обновлений \
-                      и их триггеры выключаются, задачи проверки и перезагрузки — тоже. Windows больше не качает и не \
-                      ставит обновления в фоне и не сбрасывает настройки. Ручной режим мягче: без фоновых загрузок, но \
-                      «Проверить наличие обновлений» в Параметрах работает. Перед блокировкой установите все обновления.",
+            summary: "Отключение Центра обновления, ручная установка или настройки Windows",
+            details: "Отключение меняет политики, службы, триггеры и задачи Центра обновления. При смене режима \
+                      программа возвращает сохранённые параметры. Ручная установка и настройки Windows меняют только \
+                      политику автоматического обновления.",
             choices: vec![
-                update_choice("block", "Полностью заблокировать обновления", "заблокированы", true, false).rec(),
-                update_choice("manual", "Ручной режим: только когда я сам нажму «Проверить»", "ручной режим", false, true),
-                update_choice("auto", "Автоматически, как в Windows", "автоматически", false, false),
+                ch("block", "Отключить Центр обновления", "блокировка").rec().with(block_entries()),
+                ch("manual", "Ручная установка", "ручной режим").with(vec![reg(AU, "NoAutoUpdate", 1)]),
+                ch("auto", "Настройки Windows", "по умолчанию").with(vec![unset(AU, "NoAutoUpdate")]),
             ],
             default_choice: Some("auto"),
+            prepare: Some(prepare_updates),
             apply: Some(|e, _, c| {
-                if old_full_block(e) {
-                    return Err("Действует блокировка версии 2.x — сначала снимите её кнопкой «Вернуть как было».".into());
-                }
                 if c != Some("block") {
-                    return undo_block(e);
+                    return Ok(());
                 }
                 disable_services(e, &UPDATE_SERVICES, true)?;
-                remove_triggers(e, &UPDATE_SERVICES)?;
-                disable_tasks(e, &UPDATE_TASKS);
-                Ok(())
+                let skipped = remove_triggers(e, &UPDATE_SERVICES) + disable_tasks(e, &UPDATE_TASKS);
+                report_skipped(e, skipped)
             }),
             status: Some(updates_status),
             unlock: Some(|e, _| {
-                if !old_full_block(e) {
+                if legacy::restore(legacy::updates(e), e)? {
+                    return Ok(true);
+                }
+                // Без копии сбрасываем весь набор только при его точном совпадении.
+                if block_entries().iter().all(|x| x.is_set(e)) {
                     return Ok(false);
                 }
-                e.run_script("WindowsUpdate.ps1", UPDATES_PS1, &["-Action", "Enable"])?;
+                if update_access_restricted(e) {
+                    return Err("Исходные параметры не сохранены. Текущие настройки отличаются от набора программы.".into());
+                }
+                e.delete_reg(AU, "NoAutoUpdate")?;
                 Ok(true)
             }),
-            note: Some(|e, _| old_full_block(e).then(|| "Сейчас действует полная блокировка версии 2.x (с правами TrustedInstaller). «Вернуть как было» снимет её встроенным скриптом автора LLC в отдельном окне.".into())),
-            ..t("sec.updates", "Обновления Windows")
+            note: Some(|e, _| legacy::updates(e).map(|mode| mode.note().into())),
+            ..t(UPDATES, "Обновления Windows")
         },
         Tweak {
             reboot: true,
             impact: Impact::Medium,
-            summary: "Windows не подменит драйвер видеокарты из Центра обновления",
-            details: "Блокирует скрытую фоновую установку драйверов: службу установки устройств и её сетевые триггеры, \
-                      поиск драйверов через Windows Update, доставку драйверов через обновления, загрузку метаданных \
-                      и панелей управления устройств. Иначе Windows может молча заменить драйвер, поставленный через \
-                      NVCleanstall. Ручная установка драйверов и работа USB-устройств сохраняются.",
-            entries: vec![
-                reg(dsearch, "SearchOrderConfig", 0).or(1),
-                reg(dsearch, "DontSearchWindowsUpdate", 1),
-                reg(dsearch, "DriverUpdateWizardWuSearchEnabled", 0),
-                reg(dpolicy, "SearchOrderConfig", 0),
-                reg(dpolicy, "DontSearchWindowsUpdate", 1),
-                reg(dpolicy, "DontPromptForWindowsUpdate", 1),
-                reg(dpolicy, "DriverUpdateWizardWuSearchEnabled", 0),
-                reg(devinst, "DisableSendGenericDriverNotFoundToWER", 1),
-                reg(devinst, "DisableSendRequestAdditionalSoftwareToWER", 1),
-                reg(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DeviceInstaller", "DisableWuSearch", 1),
-                reg(WU, "ExcludeWUDriversInQualityUpdate", 1),
-                reg(r"HKLM\SOFTWARE\WOW6432Node\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate", 1),
-                reg(r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Device Metadata", "PreventDeviceMetadataFromNetwork", 1),
-                reg(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata", "PreventDeviceMetadataFromNetwork", 1).or(0),
-                reg(LEGACY_AU, "IncludeRecommendedUpdates", 0),
-            ],
+            summary: "Отключает автоматический поиск и установку драйверов через Windows",
+            details: "Меняет параметры поиска драйверов и загрузки метаданных устройств, службу установки устройств, её \
+                      триггеры, задачи и записи hosts. Режим Центра обновления задаётся отдельно.",
             dynamic: Some(driver_entries),
-            unlock: Some(|e, _| {
-                if !old_driver_lock(e) {
-                    return Ok(false);
-                }
-                e.run_script("DriverUpdates.ps1", DRIVERS_PS1, &["-Action", "Enable"])?;
-                Ok(true)
-            }),
-            note: Some(|e, _| old_driver_lock(e).then(|| "Действует блокировка версии 2.x: её разделы заперты на запись. «Вернуть как было» снимет её встроенным скриптом автора LLC.".into())),
+            status: Some(drivers_status),
+            unlock: Some(|e, _| legacy::restore(legacy::drivers(e), e)),
+            note: Some(|e, _| legacy::drivers(e).map(|mode| mode.note().into())),
+            prepare: Some(|e, _, _| legacy::check(legacy::drivers(e))),
             apply: Some(|e, _, _| {
-                if old_driver_lock(e) {
-                    return Err("Автоустановка драйверов уже заблокирована версией 2.x.".into());
-                }
-                disable_services(e, &["DsmSvc", "wuqisvc"], true)?;
-                remove_triggers(e, &["DsmSvc", "wuqisvc"])?;
-                disable_tasks(e, &DRIVER_TASKS);
+                disable_services(e, &DRIVER_SERVICES, true)?;
+                let skipped = remove_triggers(e, &DRIVER_SERVICES) + disable_tasks(e, &DRIVER_TASKS);
                 e.set_hosts_block("drivers", &DRIVER_HOSTS)?;
-                e.exec("ipconfig", &["/flushdns"]).map(drop)
+                e.exec("ipconfig", &["/flushdns"])?;
+                report_skipped(e, skipped)
             }),
             revert: Some(|e, _, _| e.remove_hosts_block("drivers", &DRIVER_HOSTS)),
             revert_default: Some(|e, _| {
@@ -377,23 +400,21 @@ pub fn tweaks() -> Vec<Tweak> {
             lowers_security: true,
             impact: Impact::High,
             reboot: true,
-            summary: "Целостность памяти выключена, античит Faceit работает",
-            details: "HVCI («Целостность памяти») проверяет код ядра через гипервизор и заметно снижает FPS. Оптимально \
-                      для Faceit — VBS оставить, HVCI выключить: античит получает нужную ему виртуализацию, а основная \
-                      потеря производительности уходит. Полное отключение даёт максимум FPS, но Faceit на некоторых \
-                      аккаунтах может потребовать включить VBS — тогда верните первый вариант.",
+            summary: "Раздельное управление VBS и целостностью памяти",
+            details: "HVCI использует гипервизор для проверки кода ядра. Можно оставить VBS без HVCI, отключить оба \
+                      компонента вместе с запуском гипервизора или включить оба компонента.",
             choices: vec![
-                ch("nohvci", "VBS вкл, HVCI выкл — оптимально для Faceit", "VBS вкл, HVCI выкл").rec().with(vec![
+                ch("nohvci", "Включить VBS без HVCI", "VBS вкл, HVCI выкл").rec().with(vec![
                     reg(DG, "EnableVirtualizationBasedSecurity", 1),
                     reg(HVCI, "Enabled", 0),
                     reg(CG, "Enabled", 0),
                 ]),
-                ch("off", "Выключить VBS и HVCI полностью — максимум FPS", "всё выключено").with(vec![
+                ch("off", "Отключить VBS и HVCI", "всё выключено").with(vec![
                     reg(DG, "EnableVirtualizationBasedSecurity", 0),
                     reg(HVCI, "Enabled", 0),
                     reg(CG, "Enabled", 0),
                 ]),
-                ch("on", "Всё включено, как в Windows 11", "VBS + HVCI").with(vec![reg(DG, "EnableVirtualizationBasedSecurity", 1), reg(HVCI, "Enabled", 1)]),
+                ch("on", "Включить VBS и HVCI", "VBS + HVCI").with(vec![reg(DG, "EnableVirtualizationBasedSecurity", 1), reg(HVCI, "Enabled", 1)]),
             ],
             default_choice: Some("on"),
             apply: Some(|e, _, c| e.set_bcd("hypervisorlaunchtype", if c == Some("off") { "off" } else { "auto" })),
@@ -414,24 +435,22 @@ pub fn tweaks() -> Vec<Tweak> {
             lowers_security: true,
             impact: Impact::Medium,
             reboot: true,
-            summary: "Меньше накладных расходов на системные вызовы",
-            details: "Выключает программные защиты от уязвимостей процессора (Spectre v2, Meltdown, Downfall). Прирост \
-                      заметнее всего на Intel до 10-го поколения и там, где много системных вызовов — ввод, сеть, \
-                      драйверы. На новых процессорах часть защит аппаратная, выигрыш меньше. Защита от атак через \
-                      браузер и вредоносный код снижается.",
+            summary: "Отключает программные меры против Spectre v2, Meltdown и Downfall",
+            details: "Меняет параметры ядра Windows для обработки уязвимостей процессора. Аппаратные механизмы зависят \
+                      от модели процессора.",
             entries: vec![reg(MM, "FeatureSettingsOverride", 0x0200_0003), reg(MM, "FeatureSettingsOverrideMask", 3)],
-            ..t("sec.spectre", "Без защиты от Spectre и Meltdown")
+            ..t("sec.spectre", "Отключить меры против Spectre и Meltdown")
         },
         Tweak {
             lowers_security: true,
             reboot: true,
-            summary: "Программы получают права без затемнения экрана",
-            details: "Как советует автор LLC: ползунок UAC на «Никогда не уведомлять» — права администратора без окна \
-                      подтверждения, но UAC продолжает работать и приложения из Store запускаются. Полное отключение \
-                      ломает Калькулятор, Фотографии, Терминал и некоторые VPN и для FPS не нужно.",
+            summary: "Режим без запросов или полное отключение UAC",
+            details: "Режим без запросов включает UAC и автоматически повышает права администратора. Оба профиля \
+                      используют этот вариант. Полное отключение UAC вступает в силу после перезагрузки и может повлиять \
+                      на запуск приложений Microsoft Store.",
             choices: vec![
-                uac("quiet", "Без уведомлений («Никогда не уведомлять»)", "без запросов", 1, 0, 0).rec(),
-                uac("off", "Полностью отключить (ломает приложения из Store)", "выключен", 0, 0, 0),
+                uac("quiet", "Без запросов для администратора", "без запросов", 1, 0, 0).rec(),
+                uac("off", "Полностью отключить UAC", "выключен", 0, 0, 0),
                 uac("default", "Как в Windows", "по умолчанию", 1, 5, 1),
             ],
             default_choice: Some("default"),
@@ -440,10 +459,8 @@ pub fn tweaks() -> Vec<Tweak> {
         Tweak {
             lowers_security: true,
             summary: "Скачанные программы запускаются без окна SmartScreen",
-            details: "Скачанные файлы больше не помечаются «из Интернета»: программы, установщики и архивы запускаются \
-                      сразу, без проверки репутации и вопроса «Издатель не может быть проверен». Минус: Windows и Office \
-                      перестают отличать файлы из Интернета — например, макросы в скачанных документах больше не \
-                      блокируются.",
+            details: "Отключает проверку репутации файлов в Проводнике и сохранение метки «из Интернета». Метку \
+                      источника также используют приложения Office при открытии документов.",
             entries: {
                 let types = ".exe;.bat;.cmd;.msi;.vbs;.js;.lnk;.zip;.rar;.tar;.gz;.7z;.reg;.ps1";
                 vec![
@@ -461,13 +478,11 @@ pub fn tweaks() -> Vec<Tweak> {
         },
         Tweak {
             lowers_security: true,
-            summary: "Диск не шифруется сам, процессор не тратится на шифрование",
-            details: "Windows 11 часто сама шифрует системный диск. Программное шифрование добавляет работу процессору \
-                      при каждом чтении и записи. Сначала расшифруйте диск (идёт в фоне), а когда расшифровка \
-                      закончится — запретите шифрование и выключите службу. Если пользуетесь шифрованием осознанно, \
-                      сначала убедитесь, что знаете ключ восстановления.",
+            summary: "Фоновая расшифровка диска и отключение автошифрования",
+            details: "Расшифровка системного диска выполняется в фоне. Отключение службы BitLocker доступно после \
+                      завершения расшифровки. Оба варианта отключают автоматическое шифрование.",
             choices: vec![
-                ch("off", "Запретить автошифрование и выключить службу BitLocker", "выключено").rec().with(vec![reg(BITLOCKER, "PreventDeviceEncryption", 1)]),
+                ch("off", "Отключить автошифрование и службу BitLocker", "выключено").rec().with(vec![reg(BITLOCKER, "PreventDeviceEncryption", 1)]),
                 ch("decrypt", "Расшифровать системный диск (в фоне)", "расшифровка").with(vec![reg(BITLOCKER, "PreventDeviceEncryption", 1)]),
             ],
             apply: Some(|e, s, c| {
@@ -476,7 +491,7 @@ pub fn tweaks() -> Vec<Tweak> {
                     return e.exec("manage-bde", &["-off", &drive]).map(drop);
                 }
                 if s.probe.as_ref().and_then(|p| p.bit_locker).is_some_and(|v| v != 0) {
-                    return Err("Диск ещё зашифрован или расшифровывается — дождитесь окончания расшифровки.".into());
+                    return Err("Служба BitLocker доступна для отключения после расшифровки диска.".into());
                 }
                 e.set_service_start("BDESVC", StartType::Disabled)
             }),
@@ -490,7 +505,7 @@ pub fn tweaks() -> Vec<Tweak> {
                 match () {
                     () if prevent && e.service("BDESVC").is_some_and(|c| c.start == 4) => Status::new(State::Applied, "выключено").with("off"),
                     () if prevent && decrypting => Status::new(State::Applied, "расшифровка запущена").with("decrypt"),
-                    () if prevent => Status::new(State::Partial, "шифрование запрещено"),
+                    () if prevent => Status::new(State::Partial, "автошифрование выкл."),
                     () => Status::new(State::Default, "по умолчанию"),
                 }
             }),
@@ -508,4 +523,146 @@ pub fn tweaks() -> Vec<Tweak> {
             ..t("sec.bitlocker", "BitLocker и автошифрование")
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::tests::{Sandbox, snapshot};
+
+    fn tweak(id: &str) -> Tweak {
+        tweaks().into_iter().find(|t| t.id == id).unwrap()
+    }
+
+    #[test]
+    fn uac_quiet_and_off_are_distinct_and_restore_the_initial_mode() {
+        let mut sb = Sandbox::new();
+        let (e, s, t) = (&mut sb.e, Sys::sample(), tweak("sec.uac"));
+        e.set_reg(UAC, "EnableLUA", 0).unwrap();
+        let before = snapshot(e, UAC);
+        for (mode, enabled) in [("quiet", 1), ("off", 0), ("quiet", 1)] {
+            apply(&t, Some(mode), e, &s).unwrap();
+            assert_eq!(e.reg_u32(UAC, "EnableLUA"), Some(enabled));
+            assert_eq!(status(&t, e, &s).choice, Some(mode));
+        }
+        revert(&t, e, &s).unwrap();
+        assert_eq!(snapshot(e, UAC), before);
+    }
+
+    #[test]
+    fn manual_updates_preserve_other_policies_with_and_without_a_backup() {
+        let mut sb = Sandbox::new();
+        let (e, s, t) = (&mut sb.e, Sys::sample(), tweak(UPDATES));
+        e.set_reg(WU, "WUServer", "https://updates.example").unwrap();
+        e.set_reg(AU, "UseWUServer", 1).unwrap();
+        e.set_reg(AU, "AUOptions", 4).unwrap();
+        let policies = snapshot(e, WU);
+        e.set_reg(AU, "NoAutoUpdate", 0).unwrap();
+        let before = snapshot(e, WU);
+        for mode in ["manual", "auto", "manual"] {
+            apply(&t, Some(mode), e, &s).unwrap();
+            assert_eq!(status(&t, e, &s).choice, Some(mode));
+            assert_eq!(e.record(UPDATES).unwrap().registry.len(), 1);
+            assert_eq!(e.reg_str(WU, "WUServer").as_deref(), Some("https://updates.example"));
+        }
+        revert(&t, e, &s).unwrap();
+        assert_eq!(snapshot(e, WU), before);
+        e.set_reg(AU, "NoAutoUpdate", 1).unwrap();
+        revert(&t, e, &s).unwrap();
+        assert_eq!(snapshot(e, WU), policies);
+        assert!(e.calls.is_empty());
+    }
+
+    #[test]
+    fn changing_update_mode_restores_the_entire_previous_configuration() {
+        const SERVICE: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\wuauserv";
+        for next in ["manual", "auto"] {
+            let mut sb = Sandbox::new();
+            let (e, s, t) = (&mut sb.e, Sys::sample(), tweak(UPDATES));
+            e.set_reg(SERVICE, "Start", 2).unwrap();
+            e.set_reg(SERVICE, "DelayedAutostart", 1).unwrap();
+            e.set_reg(&format!(r"{SERVICE}\TriggerInfo\0"), "Data", 42).unwrap();
+            e.set_reg(WU, "WUServer", "https://updates.example").unwrap();
+            let original = snapshot(e, SERVICE);
+            let policies = snapshot(e, WU);
+            let task = UPDATE_TASKS[0];
+            let unchanged = UPDATE_TASKS[1];
+            e.fakes.insert(format!("task:{unchanged}"), "disabled".into());
+            apply(&t, Some("block"), e, &s).unwrap();
+            assert_eq!(e.task_enabled(task), Some(false));
+            // Служба изменилась вне программы. При прежних политиках полного совпадения уже нет.
+            e.set_reg(SERVICE, "Start", 3).unwrap();
+            assert_eq!(status(&t, e, &s).state, State::Partial);
+            e.calls.clear();
+            apply(&t, Some(next), e, &s).unwrap();
+            assert_eq!(snapshot(e, SERVICE), original);
+            assert_eq!(e.task_enabled(task), Some(true));
+            assert_eq!(e.task_enabled(unchanged), Some(false));
+            assert!(!e.calls.iter().any(|c| c.contains(unchanged)));
+            assert_eq!(status(&t, e, &s).choice, Some(next));
+            revert(&t, e, &s).unwrap();
+            assert_eq!(snapshot(e, WU), policies);
+            assert_eq!(snapshot(e, SERVICE), original);
+        }
+    }
+
+    #[test]
+    fn incompatible_settings_are_detected_before_the_first_write() {
+        let mut sb = Sandbox::new();
+        let (e, s) = (&mut sb.e, Sys::sample());
+        e.set_reg(r"HKLM\SOFTWARE\WUBlocker", "DriverUpdatesLocked", 1).unwrap();
+        e.set_reg(WU, "WUServer", "http://localhost").unwrap();
+        let before = snapshot(e, r"HKLM\SOFTWARE");
+        for id in [UPDATES, "sec.drivers"] {
+            let t = tweak(id);
+            assert_eq!(status(&t, e, &s).state, State::Partial);
+            assert!(apply(&t, t.recommended(), e, &s).is_err());
+            assert!(e.record(id).is_none());
+            assert_eq!(snapshot(e, r"HKLM\SOFTWARE"), before);
+            // В песочнице скрипт только записывается. Нулевой код не доказывает возврат.
+            let error = revert(&t, e, &s).unwrap_err();
+            assert!(error.contains("сохраняется блокировка"), "{error}");
+            assert_eq!(snapshot(e, r"HKLM\SOFTWARE"), before);
+        }
+        assert_eq!(e.calls, ["SCRIPT WindowsUpdate.ps1 -Action Enable", "SCRIPT DriverUpdates.ps1 -Action Enable"]);
+    }
+
+    #[test]
+    fn a_skipped_setting_is_not_reported_as_success_after_restarting() {
+        let mut sb = Sandbox::new();
+        let (e, s, t) = (&mut sb.e, Sys::sample(), tweak(UPDATES));
+        apply(&t, Some("block"), e, &s).unwrap();
+        e.begin(UPDATES, t.title);
+        assert!(report_skipped(e, 1).is_err());
+        e.finish(Some("block"), false, true).unwrap();
+        assert_eq!(status(&t, e, &s).state, State::Partial);
+        let saved = crate::engine::state::State::load(&e.data_dir().join("state.json"), false);
+        assert_eq!(saved.records[UPDATES].data["SkippedSettings"], 1);
+        revert(&t, e, &s).unwrap();
+        assert_eq!(status(&t, e, &s).state, State::Default);
+    }
+
+    #[test]
+    fn external_policy_change_is_visible_and_does_not_trigger_a_write() {
+        let mut sb = Sandbox::new();
+        let (e, s, t) = (&mut sb.e, Sys::sample(), tweak(UPDATES));
+        apply(&t, Some("manual"), e, &s).unwrap();
+        e.delete_reg(AU, "NoAutoUpdate").unwrap();
+        assert_eq!(status(&t, e, &s).state, State::Partial);
+        assert!(!e.value_exists(AU, "NoAutoUpdate"));
+        revert(&t, e, &s).unwrap();
+        assert_eq!(status(&t, e, &s).state, State::Default);
+    }
+
+    #[test]
+    fn protection_health_requires_a_current_report() {
+        let mut sb = Sandbox::new();
+        let (e, mut s, t) = (&mut sb.e, Sys::sample(), tweak("sec.defender"));
+        e.set_reg(r"HKLM\SYSTEM\CurrentControlSet\Services\WinDefend", "Start", 2).unwrap();
+        assert_eq!(status(&t, e, &s).text, "нет данных");
+        s.probe = Some(serde_json::from_str(r#"{"DefenderHealthy":true}"#).unwrap());
+        assert_eq!(status(&t, e, &s).text, "активен");
+        s.probe = Some(serde_json::from_str("{}").unwrap());
+        assert_eq!(status(&t, e, &s).text, "нет данных");
+    }
 }

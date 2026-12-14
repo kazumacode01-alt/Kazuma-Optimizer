@@ -1,8 +1,6 @@
 //! Значения реестра и их запись в state.json.
 //!
-//! Формат JSON совпадает с версией 2.x: DWord — число, QWord — строка с числом,
-//! Binary — строка HEX, MultiString — массив. Поэтому откат работает и для твиков,
-//! применённых старой версией на PowerShell.
+//! В JSON DWord — число, QWord — строка с числом, Binary — строка HEX, MultiString — массив.
 
 use serde_json::{Value, json};
 use std::borrow::Cow;

@@ -167,7 +167,7 @@ pub struct Verdict {
     pub buffer: u32,
 }
 
-/// Вывод: можно ли играть, где теряется и что делать.
+/// Состояние сети, участок потерь и варианты дополнительной проверки.
 pub fn verdict(d: &Data) -> Verdict {
     let sent: usize = d.regions.iter().map(|r| r.stats.sent).sum();
     let lost: usize = d.regions.iter().map(|r| r.stats.lost).sum();
@@ -181,30 +181,30 @@ pub fn verdict(d: &Data) -> Verdict {
     if no_net && (near_dead || d.near.is_none()) {
         v.level = Level::Bad;
         v.cause = Cause::Offline;
-        v.title = "Интернета нет".into();
-        v.place = if d.router.as_ref().is_some_and(|r| r.loss < 100.0) { "Роутер отвечает, а дальше связи нет." } else { "Не отвечает даже роутер." }.into();
-        v.advice = vec!["Проверьте кабель и перезагрузите роутер. Не помогло — звоните провайдеру.".into()];
+        v.title = "Нет ответа от внешних узлов".into();
+        v.place = if d.router.as_ref().is_some_and(|r| r.loss < 100.0) { "Роутер отвечает. Внешние адреса недоступны." } else { "Ответ от роутера не получен." }.into();
+        v.advice = vec!["Состояние подключения к провайдеру отображается в разделе WAN роутера.".into()];
         return v;
     }
     if no_net {
         v.level = Level::Bad;
         v.cause = Cause::Valve;
         v.title = "Серверы Valve не отвечают".into();
-        v.place = "Интернет работает, но ни одна точка Valve не ответила: сбой у Valve или блокировка пингов по пути.".into();
-        v.advice = vec!["Проверьте, заходит ли в сеть сам Steam, и повторите проверку через несколько минут.".into()];
+        v.place = "Контрольный адрес отвечает. Узлы Valve не ответили на пинг.".into();
+        v.advice = vec!["Доступность Steam можно проверить по состоянию подключения в клиенте.".into()];
         return v;
     }
     (v.level, v.title) = match () {
-        () if loss >= LOSS_BAD || jitter >= JITTER_BAD => (Level::Bad, "Рейтинг лучше не играть".into()),
-        () if loss >= LOSS_OK || jitter >= JITTER_WARN => (Level::Warn, "Играть можно, но возможны рывки".into()),
-        () => (Level::Good, "Интернет в порядке, можно играть".into()),
+        () if loss >= LOSS_BAD || jitter >= JITTER_BAD => (Level::Bad, "Высокие потери пакетов или скачки задержки".into()),
+        () if loss >= LOSS_OK || jitter >= JITTER_WARN => (Level::Warn, "Небольшие потери пакетов или скачки задержки".into()),
+        () => (Level::Good, "Соединение стабильно".into()),
     };
     v.buffer = if loss >= 3.0 || jitter >= JITTER_BAD { 2 } else { u32::from(v.level != Level::Good) };
 
     let lossy = loss >= LOSS_OK;
     let jumpy = jitter >= JITTER_WARN;
     let busy = !d.game_running && (d.down_mbps >= 10.0 || d.up_mbps >= 3.0);
-    // Узел виноват, только если портит то же, что испорчено до Valve: роутеры часто лениво отвечают на пинг
+    // Считаем участок проблемным, если те же отклонения есть и в замерах до Valve.
     let bad = |n: &Option<Stats>| {
         n.as_ref().is_some_and(|n| n.loss < 100.0 && ((lossy && n.loss >= 1.0 && n.lost >= 2) || (jumpy && n.jitter.unwrap_or(0) >= JITTER_WARN)))
     };
@@ -212,47 +212,47 @@ pub fn verdict(d: &Data) -> Verdict {
     if v.level != Level::Good {
         if bad(&d.router) {
             v.cause = Cause::Home;
-            v.place = "Проблема дома: связь портится уже между компьютером и роутером.".into();
+            v.place = "Отклонения видны уже на участке от компьютера до роутера.".into();
             advice.push(if d.wifi {
                 format!(
-                    "Вы играете по Wi-Fi{}. Подключитесь кабелем или сядьте ближе к роутеру и включите 5 ГГц.",
+                    "Подключение по Wi-Fi{}. Для сравнения подойдёт замер по кабелю или в диапазоне 5 ГГц.",
                     d.wifi_signal.map(|s| format!(" (сигнал {s} %)")).unwrap_or_default()
                 )
             } else {
-                "Замените сетевой кабель, попробуйте другой порт роутера и перезагрузите роутер.".into()
+                "Повторный замер с другим кабелем или портом роутера поможет проверить проводное подключение.".into()
             });
         } else if bad(&d.isp) {
             v.cause = Cause::Line;
-            v.place = "Проблема между роутером и провайдером: линия или забитый канал.".into();
-            advice.push("Остановите загрузки на других устройствах (телефоны, ТВ, облако) и перезагрузите роутер.".into());
-            advice.push("Если не помогло — это линия провайдера: нужна заявка.".into());
+            v.place = "Отклонения начинаются между роутером и узлом провайдера.".into();
+            advice.push("Для сравнения можно повторить замер без параллельных загрузок в домашней сети.".into());
+            advice.push("Если результат повторяется, сводка замера пригодится для обращения к провайдеру.".into());
         } else if lossy
             && (d.near.as_ref().is_some_and(|n| n.loss >= LOSS_OK && n.lost >= 2) || d.regions.iter().filter(|r| r.stats.loss >= LOSS_OK).count() * 2 > d.regions.len())
         {
             v.cause = Cause::Isp;
-            v.place = "Дома всё чисто. Потери начинаются в сети провайдера или сразу за ней.".into();
-            advice.push("Настройками компьютера это не исправить. Можно переподключить интернет в роутере (страница роутера → WAN/Интернет → отключить и подключить) и проверить ещё раз: программа покажет, изменился ли путь.".into());
-            advice.push("Повторяется — отправьте провайдеру текст для поддержки (кнопка «Скопировать для провайдера»).".into());
+            v.place = "Потери начинаются в сети провайдера или на следующем участке маршрута.".into();
+            advice.push("После переподключения к провайдеру новый замер покажет, изменился ли маршрут.".into());
+            advice.push("В результатах проверки доступна сводка для провайдера.".into());
         } else {
             v.cause = Cause::Far;
-            v.place = "Дома всё чисто. Портится дальний путь до части серверов Valve.".into();
-            advice.push("Попробуйте позже или другой регион: часто это перегрузка магистрали, и она проходит сама.".into());
+            v.place = "Отклонения видны на дальнем участке маршрута до узлов Valve.".into();
+            advice.push("Сравнение по регионам и времени помогает выявить перегрузку отдельных маршрутов.".into());
         }
     }
-    // Один регион заметно хуже остальных — советуем не его
+    // Регионы с потерями как минимум на 3 процентных пункта выше общего уровня.
     let worse: Vec<&str> = d.regions.iter().filter(|r| r.stats.loss >= loss + 3.0).map(|r| r.name.as_str()).collect();
     if !worse.is_empty() && worse.len() < d.regions.len() {
-        advice.push(format!("Хуже остальных: {}. Этот регион лучше не выбирать.", worse.join(", ")));
+        advice.push(format!("Потери выше среднего в следующих регионах — {}.", worse.join(", ")));
     }
     if busy {
         advice.push(format!(
-            "Сейчас что-то качает: приём {:.1}, отдача {:.1} Мбит/с. Закройте загрузки Steam, торренты, облако и повторите.",
+            "Во время замера входящий трафик составил {:.1} Мбит/с, исходящий — {:.1} Мбит/с. Фоновые загрузки могут повлиять на результат.",
             d.down_mbps, d.up_mbps
         ));
     }
     if v.buffer > 0 {
         advice.push(format!(
-            "На это время в CS2: Настройки → Игра → «Буферизация для сглаживания джиттера и потери пакетов» → {} тик{} (добавит около {} мс задержки).",
+            "Расчётная буферизация для CS2 — {} тик{} (около {} мс дополнительной задержки). Параметр находится в «Настройки» → «Игра».",
             v.buffer,
             if v.buffer == 2 { "а" } else { "" },
             v.buffer * 16
@@ -261,7 +261,7 @@ pub fn verdict(d: &Data) -> Verdict {
     if let Some(b) = &best
         && b.stats.ping.is_some_and(|p| p >= 100)
     {
-        advice.push(format!("Пинг до ближайшего региона ({}) — {} мс: это расстояние и маршрут, а не потери.", b.name, b.stats.ping.unwrap_or(0)));
+        advice.push(format!("Минимальный пинг до узлов Valve ({}) — {} мс. На него влияют расстояние и маршрут.", b.name, b.stats.ping.unwrap_or(0)));
     }
     v.advice = advice;
     v
@@ -387,7 +387,7 @@ pub fn compare_paths(old: &[Path], new: &[Path]) -> Comparison {
 }
 
 /// С какого узла теряется: первый узел, после которого потери есть на всех отвечающих узлах до конца пути.
-/// Потери только на одном узле посередине — это он сам лениво отвечает на пинг.
+/// Потери на одном промежуточном узле могут отражать низкий приоритет ICMP.
 pub fn loss_point(hops: &[Hop], dest: &Stats) -> Option<usize> {
     if dest.lost < 5 || dest.loss < LOSS_BAD {
         return None;
@@ -478,7 +478,7 @@ fn csv_fields(line: &str) -> Vec<String> {
     out
 }
 
-/// История проверок (совместима с файлом версии 2.x).
+/// История проверок в netcheck.csv.
 pub fn read_history(text: &str) -> Vec<HistoryRow> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let Some(head) = lines.next() else { return vec![] };
@@ -513,7 +513,7 @@ fn history_line(when: &str, v: &Verdict, d: &Data) -> String {
     fields.iter().map(|f| format!("\"{}\"", f.replace('"', "\"\""))).collect::<Vec<_>>().join(",") + "\r\n"
 }
 
-/// Сохранённый путь прошлой проверки (netpath.json, формат 2.x).
+/// Сохранённый путь прошлой проверки (netpath.json).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct PathState2 {
@@ -1001,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn history_reads_version_2_file() {
+    fn history_reads_quoted_csv_with_bom() {
         let text = "\u{feff}\"Time\",\"Level\",\"Cause\",\"LossPct\",\"PingMs\"\r\n\"2026-12-12 21:05\",\"warn\",\"isp\",\"1.3\",\"41\"\r\n";
         let h = read_history(text);
         assert_eq!(h, vec![HistoryRow { time: "2026-12-12 21:05".into(), level: "warn".into(), cause: "isp".into(), loss: 1.3, ping: Some(41) }]);

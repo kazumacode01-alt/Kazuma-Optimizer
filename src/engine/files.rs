@@ -13,7 +13,7 @@ fn block_end(name: &str) -> String {
     format!("# <<< KazumaOptimizer: {name}")
 }
 
-/// Запись «0.0.0.0 домен», которую добавляла версия 1.x вне блока.
+/// Отдельная запись «0.0.0.0 домен» вне именованного блока.
 fn is_old_entry(line: &str, domains: &[&str]) -> bool {
     let mut p = line.split_whitespace();
     p.next() == Some("0.0.0.0") && p.next().is_some_and(|d| domains.contains(&d)) && p.next().is_none()

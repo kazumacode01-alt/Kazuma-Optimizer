@@ -40,7 +40,7 @@ impl Section {
             Self::Game => "Игра и задержки",
             Self::System => "Питание и устройства",
             Self::Network => "Сеть",
-            Self::Security => "Защита и обновления",
+            Self::Security => "Система и обновления",
             Self::Privacy => "Фон и телеметрия",
             Self::Interface => "Интерфейс Windows",
             Self::Apps => "Приложения и службы",
@@ -52,7 +52,7 @@ impl Section {
             Self::Game => "Полный экран, Game Bar, HAGS, планировщик, таймер, мышь, настройки CS2, драйвер NVIDIA и Steam",
             Self::System => "Схема питания, энергосбережение устройств, прерывания и MSI, память и файл подкачки",
             Self::Network => "Сетевая карта без энергосбережения, сетевой стек, Wi-Fi и проверка интернета перед игрой",
-            Self::Security => "VBS и HVCI, Spectre, UAC, SmartScreen, обновления Windows и драйверов. FPS ценой защиты",
+            Self::Security => "Защитник Windows, обновления и драйверы, UAC, VBS, HVCI, Spectre, SmartScreen и BitLocker",
             Self::Privacy => "Телеметрия, трассировка, Copilot и Recall, реклама, фоновые приложения и уведомления",
             Self::Interface => "Визуальные эффекты, отклик меню и клавиатуры, панель задач, Проводник, время и языки",
             Self::Apps => "Службы Windows, удаление встроенных приложений, скачивание программ и автозагрузка",
@@ -110,8 +110,8 @@ impl Need {
             Self::Steam => (s.steam.is_some(), "Steam не найден"),
             Self::Cs2 => (s.cs2.is_some(), "CS2 не найдена"),
             Self::Ram16 => (s.ram_gb >= 15, "нужно 16 ГБ памяти или больше"),
-            Self::SafeMode => (s.safe_mode, "только в Безопасном режиме"),
-            Self::NotSafeMode => (!s.safe_mode, "не в Безопасном режиме"),
+            Self::SafeMode => (s.safe_mode, "в безопасном режиме"),
+            Self::NotSafeMode => (!s.safe_mode, "при обычной загрузке"),
         };
         (!ok).then_some(why)
     }
@@ -167,7 +167,7 @@ type DefaultFn = fn(&mut Engine, &Sys) -> Res;
 type StatusFn = fn(&Engine, &Sys) -> Status;
 type EntriesFn = fn(&Engine, &Sys, Option<&str>) -> Vec<Entry>;
 type NoteFn = fn(&Engine, &Sys) -> Option<String>;
-/// Снять чужую блокировку (версии 2.x) перед откатом. `true` — откат на этом закончен.
+/// Снять блокировку без резервной копии. `true` — откат на этом закончен.
 type UnlockFn = fn(&mut Engine, &Sys) -> Res<bool>;
 
 #[derive(Clone, Debug, Default)]
@@ -215,12 +215,12 @@ pub struct Tweak {
     pub title: &'static str,
     /// Одна строка для списка: что изменится для человека.
     pub summary: &'static str,
-    /// Подробно: что делает, зачем и чем платим.
+    /// Действие настройки и связанные изменения.
     pub details: &'static str,
     pub impact: Impact,
-    /// Снижает защиту системы.
+    /// Настройки, снижающие защиту, исключаются из набора на главной странице.
     pub lowers_security: bool,
-    /// Вернуть нельзя (удаление приложений).
+    /// Действие без автоматического отката, например удаление приложения.
     pub irreversible: bool,
     pub needs: &'static [Need],
     pub reboot: bool,
@@ -230,6 +230,8 @@ pub struct Tweak {
     pub choices: Vec<Choice>,
     /// Вариант, совпадающий с Windows по умолчанию.
     pub default_choice: Option<&'static str>,
+    /// Проверка совместимости и возврат предыдущего режима до начала новой записи.
+    pub prepare: Option<ApplyFn>,
     pub apply: Option<ApplyFn>,
     /// Собственный откат в дополнение к сохранённым значениям.
     pub revert: Option<RevertFn>,
@@ -259,6 +261,7 @@ impl Tweak {
             dynamic: None,
             choices: vec![],
             default_choice: None,
+            prepare: None,
             apply: None,
             revert: None,
             revert_default: None,
@@ -395,6 +398,12 @@ pub fn apply(t: &Tweak, choice: Option<&str>, e: &mut Engine, s: &Sys) -> Res {
     }
     let what = choice.and_then(|k| t.choice(k)).map(|c| format!(" — {}", c.label)).unwrap_or_default();
     e.log(Level::Info, format!("=== Применение: {}{what}", t.title));
+    if let Some(prepare) = t.prepare
+        && let Err(why) = prepare(e, s, choice)
+    {
+        e.log(Level::Error, format!("{}: {why}", t.title));
+        return Err(why);
+    }
     let entries = t.all_entries(e, s, choice);
     e.begin(t.id, t.title);
     let mut result = entries.iter().try_for_each(|x| x.write(e, &x.value));
@@ -409,7 +418,7 @@ pub fn apply(t: &Tweak, choice: Option<&str>, e: &mut Engine, s: &Sys) -> Res {
 pub fn revert(t: &Tweak, e: &mut Engine, s: &Sys) -> Res {
     // Инструменты (службы, устройства, запуск CS2) возвращаются по своей записи
     if !t.is_tweak() && e.record(t.id).is_none() {
-        return Err("Это действие нельзя отменить".into());
+        return Err("Для этого действия нет записи отката".into());
     }
     e.log(Level::Info, format!("=== Откат: {}", t.title));
     let result = if e.record(t.id).is_some() {
@@ -483,12 +492,15 @@ pub(crate) mod util {
     }
 
     /// Выключает задачи планировщика. Защищённые задачи (их меняет только SYSTEM) пропускаются с предупреждением.
-    pub fn disable_tasks(e: &mut Engine, tasks: &[&str]) {
+    pub fn disable_tasks(e: &mut Engine, tasks: &[&str]) -> usize {
+        let mut skipped = 0;
         for t in tasks {
             if let Err(why) = e.set_task(t, false) {
+                skipped += 1;
                 e.log(Level::Warn, format!("Задача {t} не выключена: {why}"));
             }
         }
+        skipped
     }
 
     /// Включает задачи, которые есть в системе (откат без резервной копии).
@@ -502,14 +514,16 @@ pub(crate) mod util {
     }
 
     /// Удаляет триггеры запуска службы: раздел сохраняется целиком и возвращается при откате.
-    pub fn remove_triggers(e: &mut Engine, services: &[&str]) -> Res {
+    pub fn remove_triggers(e: &mut Engine, services: &[&str]) -> usize {
+        let mut skipped = 0;
         for s in services {
             let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{s}\TriggerInfo");
             if let Err(why) = e.delete_key(&key) {
+                skipped += 1;
                 e.log(Level::Warn, format!("Триггеры {s} не удалены: {why}"));
             }
         }
-        Ok(())
+        skipped
     }
 
     /// Пишет значение, если это возможно; часть разделов защищена — тогда пункт продолжает работу.

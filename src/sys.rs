@@ -1,6 +1,7 @@
 //! Сведения о системе, только чтение: Windows, железо, видеокарты, сеть, Steam и CS2.
 
 use crate::engine::{Engine, Mode};
+use crate::health::{AvProduct, Hotfix, MpPrefs, MpStatus, TaskState};
 use crate::smbios::{self, RamModule};
 use crate::vdf::Vdf;
 use serde::Deserialize;
@@ -69,6 +70,19 @@ pub struct Probe {
     pub pcf: Option<String>,
     pub game_bar: Option<bool>,
     pub defender: Option<DefenderPrefs>,
+    /// Сводное состояние службы, антивируса и защиты в реальном времени по Get-MpComputerStatus.
+    pub defender_healthy: Option<bool>,
+    /// Подробный отчёт Get-MpComputerStatus и Get-MpPreference для страницы «Защита и обновления».
+    pub mp: Option<MpStatus>,
+    pub mp_prefs: Option<MpPrefs>,
+    /// Антивирусы, зарегистрированные в Центре безопасности Windows.
+    #[serde(deserialize_with = "crate::health::list")]
+    pub antivirus: Vec<AvProduct>,
+    /// Задачи планировщика Центра обновления и Защитника (`UpdatesProbe`).
+    #[serde(deserialize_with = "crate::health::list")]
+    pub tasks: Vec<TaskState>,
+    /// Последнее установленное обновление Windows (`UpdatesProbe`).
+    pub hotfix: Option<Hotfix>,
     pub vbs_status: Option<i32>,
     pub hvci_running: Option<bool>,
     pub bit_locker: Option<i32>,
@@ -115,12 +129,57 @@ $names = @($o.Adapters | ForEach-Object { $_.Name })
 if ($names.Count) { $o.Bindings = @(Get-NetAdapterBinding -Name $names -ComponentID ms_lldp, ms_lltdio, ms_rspndr | ForEach-Object { [ordered]@{ Name = $_.Name; Component = $_.ComponentID; Enabled = [bool]$_.Enabled } }) }
 $g = Get-NetOffloadGlobalSetting; if ($g) { $o.Rsc = [string]$g.ReceiveSegmentCoalescing; $o.Pcf = [string]$g.PacketCoalescingFilter }
 $o.GameBar = [bool](Get-AppxPackage -Name Microsoft.XboxGamingOverlay)
-$p = Get-MpPreference; if ($p) { $o.Defender = [ordered]@{ Paths = @($p.ExclusionPath | Where-Object { $_ -and $_ -notlike 'N/A*' }); Processes = @($p.ExclusionProcess | Where-Object { $_ -and $_ -notlike 'N/A*' }) } }
+$av = Get-MpComputerStatus
+if ($av) {
+  $o.DefenderHealthy = ($av.AMServiceEnabled -and $av.AntivirusEnabled -and $av.RealTimeProtectionEnabled)
+  $sig = ''; if ($av.AntivirusSignatureLastUpdated) { $sig = $av.AntivirusSignatureLastUpdated.ToString('yyyy-MM-ddTHH:mm') }
+  $o.Mp = [ordered]@{ Service = [bool]$av.AMServiceEnabled; Antivirus = [bool]$av.AntivirusEnabled; Antispyware = [bool]$av.AntispywareEnabled; RealTime = [bool]$av.RealTimeProtectionEnabled; Behavior = [bool]$av.BehaviorMonitorEnabled; Ioav = [bool]$av.IoavProtectionEnabled; OnAccess = [bool]$av.OnAccessProtectionEnabled; Nis = [bool]$av.NISEnabled; Tamper = $av.IsTamperProtected; Mode = [string]$av.AMRunningMode; Product = [string]$av.AMProductVersion; Engine = [string]$av.AMEngineVersion; Signature = [string]$av.AntivirusSignatureVersion; SignatureDate = $sig; SignatureAge = [int64]$av.AntivirusSignatureAge; QuickScanAge = [int64]$av.QuickScanAge; FullScanAge = [int64]$av.FullScanAge }
+}
+$p = Get-MpPreference
+if ($p) {
+  $o.Defender = [ordered]@{ Paths = @($p.ExclusionPath | Where-Object { $_ -and $_ -notlike 'N/A*' }); Processes = @($p.ExclusionProcess | Where-Object { $_ -and $_ -notlike 'N/A*' }) }
+  $o.MpPrefs = [ordered]@{ Maps = [int]$p.MAPSReporting; Samples = [int]$p.SubmitSamplesConsent; Pua = [int]$p.PUAProtection; Folders = [int]$p.EnableControlledFolderAccess; Network = [int]$p.EnableNetworkProtection; RealtimeOff = [bool]$p.DisableRealtimeMonitoring }
+}
+$o.Antivirus = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | ForEach-Object { [ordered]@{ Name = [string]$_.displayName; State = [int64]$_.productState } })
 $d = Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\Microsoft\Windows\DeviceGuard; if ($d) { $o.VbsStatus = [int]$d.VirtualizationBasedSecurityStatus; $o.HvciRunning = (@($d.SecurityServicesRunning) -contains 2) }
 $v = Get-CimInstance -Namespace root\CIMV2\Security\MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume -Filter "DriveLetter='$env:SystemDrive'"; if ($v) { $o.BitLocker = [int]$v.ConversionStatus }
 $r = Get-WindowsOptionalFeature -Online -FeatureName Recall; if ($r) { $o.Recall = [string]$r.State }
 $o | ConvertTo-Json -Depth 4 -Compress
 "#;
+
+/// Задачи планировщика и последнее обновление: около двух секунд, поэтому отдельный запрос —
+/// при запуске, по кнопке «Обновить» и после изменения пунктов защиты и обновлений.
+const PROBE_UPDATES: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$o = [ordered]@{}
+$o.Tasks = @(Get-ScheduledTask -TaskPath '\Microsoft\Windows\WindowsUpdate\', '\Microsoft\Windows\UpdateOrchestrator\', '\Microsoft\Windows\InstallService\', '\Microsoft\Windows\WaaSMedic\', '\Microsoft\Windows\Windows Defender\', '\Microsoft\Windows\Device Setup\', '\Microsoft\Windows\Plug and Play\' | ForEach-Object { [ordered]@{ Path = [string]($_.TaskPath + $_.TaskName); State = [string]$_.State } })
+$h = Get-HotFix | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
+if ($h) { $o.Hotfix = [ordered]@{ Id = [string]$h.HotFixID; Date = $h.InstalledOn.ToString('yyyy-MM-dd') } }
+$o | ConvertTo-Json -Depth 4 -Compress
+"#;
+
+/// Медленная часть сведений: задачи и обновления.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct UpdatesProbe {
+    #[serde(deserialize_with = "crate::health::list")]
+    pub tasks: Vec<TaskState>,
+    pub hotfix: Option<Hotfix>,
+}
+
+impl UpdatesProbe {
+    pub fn read(e: &Engine) -> Option<Self> {
+        let out = e.ps_read(PROBE_UPDATES).ok()?;
+        let json = &out.text[out.text.find('{')?..];
+        serde_json::from_str(json.trim()).ok()
+    }
+
+    /// Дописывает сведения в основной отчёт.
+    pub fn merge_into(&self, p: &mut Probe) {
+        p.tasks = self.tasks.clone();
+        p.hotfix = self.hotfix.clone();
+    }
+}
 
 impl Probe {
     /// Одна секунда-три. В режиме Test — пусто: железо и командлеты не опрашиваются.
@@ -155,10 +214,10 @@ fn driver_model(file: &str) -> &'static str {
 pub fn mmcss_recommendation(s: &Sys) -> Option<(&'static str, String)> {
     let p = s.probe.as_ref()?;
     let active = p.active_adapters();
-    let Some(first) = active.first() else { return Some(("on", "сетевые адаптеры не найдены — MMCSS оставляем".into())) };
+    let Some(first) = active.first() else { return Some(("on", "сетевые адаптеры не найдены — MMCSS включена в автоматическом режиме".into())) };
     Some(match active.iter().find(|a| a.model == "NDIS") {
-        Some(a) => ("on", format!("драйвер NDIS ({}) — MMCSS нужна", a.description)),
-        None => ("off", format!("драйвер NetAdapterCx ({}) — MMCSS можно выключить", first.description)),
+        Some(a) => ("on", format!("драйвер NDIS ({}) — включить MMCSS", a.description)),
+        None => ("off", format!("драйвер NetAdapterCx ({}) — отключить MMCSS", first.description)),
     })
 }
 

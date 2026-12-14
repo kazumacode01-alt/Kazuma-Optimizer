@@ -4,7 +4,7 @@
 use crate::engine::system::StartType;
 use crate::engine::{Engine, Level, Res};
 
-/// Рекомендованные к отключению: тратят процессор или точно не нужны игровому ПК.
+/// Службы для группового отключения.
 pub const RECOMMENDED: &[&str] = &[
     // Телеметрия и диагностика
     "DiagTrack", "diagsvc", "WdiServiceHost", "WdiSystemHost", "InventorySvc", "WerSvc", "wercplsupport", "dmwappushservice",
@@ -33,7 +33,7 @@ pub const RECOMMENDED: &[&str] = &[
     // Store, смарт-карты
     "AppIDSvc", "ApxSvc", "CertPropSvc", "SCardSvr", "ScDeviceEnum",
     // Устаревшие и редкие
-    "OneSyncSvc", "StiSvc", "wlidsvc", "MapsBroker", "RetailDemo", "SharedRealitySvc", "wisvc", "PhoneSvc", "Fax", "AutoTimeUpdater",
+    "OneSyncSvc", "StiSvc", "MapsBroker", "RetailDemo", "SharedRealitySvc", "wisvc", "PhoneSvc", "Fax", "AutoTimeUpdater",
     "bdmshelp32", "ICCSVC", "SmsRouter", "WpcMonSvc", "AppVClient", "SCPolicySvc", "SNMPTRAP", "UevAgentService", "WMPNetworkSvc",
     "SessionEnv", "FvSvc", "WSearch", "DisplayEnhancementService", "ADPSvc", "AppMgmt", "autotimesvc", "AxInstSV", "dcsvc",
     "DmEnrollmentSvc", "embeddedmode", "EntAppSvc", "cloudidsvc", "CscService", "EFS", "hpatchmon", "KtmRm", "MSDTC", "LocalKdc",
@@ -45,7 +45,7 @@ pub const RECOMMENDED: &[&str] = &[
     "IpxlatCfgSvc", "tzautoupdate",
 ];
 
-/// Критические: отключать нельзя.
+/// Службы вкладки «Критические».
 pub const CRITICAL: &[&str] = &[
     "RpcSs", "RpcEptMapper", "DcomLaunch", "LSM", "SamSs", "Power", "BrokerInfrastructure", "CoreMessagingRegistrar",
     "WwanSvc", "EapHost", "dot3svc", "wcncsvc", "WFDSConMgrSvc", "Dnscache", "nsi", "BFE", "mpssvc", "Dhcp", "Wcmsvc", "netprofm",
@@ -61,7 +61,7 @@ pub const CRITICAL: &[&str] = &[
     "FontCache", "TextInputManagementService", "Themes", "DispBrokerDesktopSvc", "GraphicsPerfSvc", "PerfHost", "AppReadiness", "LxpSvc",
     "AudioSrv", "AudioEndpointBuilder",
     "AppXSvc", "WpnService", "WpnUserService*", "cbdhsvc*", "ClipSVC", "InstallService", "DoSvc", "PushToInstall", "UsoSvc",
-    "Appinfo", "BITS", "TrustedInstaller", "wuauserv", "WinDefend", "wscsvc", "LicenseManager", "TimeBrokerSvc", "TokenBroker",
+    "Appinfo", "BITS", "TrustedInstaller", "wuauserv", "WinDefend", "wscsvc", "LicenseManager", "TimeBrokerSvc", "TokenBroker", "wlidsvc",
     "DsSvc", "W32Time", "WarpJITSvc", "wmiApSrv", "DialogBlockingService", "MDCoreSvc", "shpamsvc", "WaaSMedicSvc",
 ];
 
@@ -71,7 +71,7 @@ pub struct FixPack {
     pub services: &'static [&'static str],
 }
 
-/// Наборы, которые возвращают работу функций, если что-то отключили лишнее.
+/// Наборы вкладки «Исправления».
 pub const FIX_PACKS: [FixPack; 19] = [
     FixPack { name: "Wi-Fi и беспроводные сети", what: "Автонастройка WLAN и WWAN, EAP, подключение к сетям Wi-Fi", services: &["WlanSvc", "WwanSvc", "EapHost", "wcncsvc", "dot3svc", "WFDSConMgrSvc", "NlaSvc"] },
     FixPack { name: "Bluetooth", what: "Беспроводные наушники, колонки, клавиатуры", services: &["bthserv", "BTAGService", "BthAvctpSvc"] },
@@ -126,6 +126,12 @@ pub fn category(name: &str) -> Category {
     }
 }
 
+/// Без помощника по входу Microsoft могут не запускаться приложения из Store.
+/// Оставляем возможность вернуть запуск вручную, если служба уже отключена.
+pub fn can_disable(name: &str) -> bool {
+    !base_name(name).unwrap_or(name).eq_ignore_ascii_case("wlidsvc")
+}
+
 /// Строка таблицы. Пользовательские копии собраны под шаблоном.
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -178,6 +184,10 @@ pub fn start_label(start: Option<u32>) -> &'static str {
 
 /// Применяет выбранные типы запуска. Шаблон пользовательской службы меняется вместе с копиями.
 pub fn apply(e: &mut Engine, changes: &[(String, StartType)]) -> Res<usize> {
+    // Проверяем весь список до первого изменения, в том числе при старых отметках в окне.
+    if changes.iter().any(|(name, start)| *start == StartType::Disabled && !can_disable(name)) {
+        return Err("Список не применён. Для службы входа Microsoft (wlidsvc) выбран неподдерживаемый тип запуска «Отключить».".into());
+    }
     e.begin("tool.services", "Службы Windows");
     let mut done = 0;
     let mut errors = vec![];
@@ -210,6 +220,25 @@ pub fn apply(e: &mut Engine, changes: &[(String, StartType)]) -> Res<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::tests::Sandbox;
+
+    #[test]
+    fn sign_in_assistant_cannot_be_disabled_even_in_a_batch() {
+        let mut sb = Sandbox::new();
+        let e = &mut sb.e;
+        e.set_reg(r"HKLM\SYSTEM\CurrentControlSet\Services\wlidsvc", "Start", 3).unwrap();
+        e.set_reg(r"HKLM\SYSTEM\CurrentControlSet\Services\Spooler", "Start", 2).unwrap();
+        for name in ["wlidsvc", "WlidSvc", "WLIDSVC_12abc"] {
+            assert_eq!(category(name), Category::Critical);
+            assert!(!can_disable(name));
+            let batch = [("Spooler".into(), StartType::Disabled), (name.into(), StartType::Disabled)];
+            assert!(apply(e, &batch).unwrap_err().contains("wlidsvc"));
+        }
+        assert_eq!(e.service("wlidsvc").unwrap().start, 3);
+        assert_eq!(e.service("Spooler").unwrap().start, 2);
+        assert!(e.calls.is_empty() && e.record("tool.services").is_none());
+        assert!(RECOMMENDED.iter().all(|name| can_disable(name)));
+    }
 
     #[test]
     fn categories_and_user_services() {

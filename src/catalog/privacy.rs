@@ -139,7 +139,7 @@ pub fn tweaks() -> Vec<Tweak> {
             dynamic: Some(telemetry_loggers),
             apply: Some(|e, _, _| {
                 disable_services(e, &TELEMETRY_SERVICES, true)?;
-                remove_triggers(e, &TELEMETRY_SERVICES)?;
+                remove_triggers(e, &TELEMETRY_SERVICES);
                 disable_tasks(e, &TELEMETRY_TASKS);
                 e.set_hosts_block("telemetry", &TELEMETRY_HOSTS)?;
                 e.exec("ipconfig", &["/flushdns"]).map(drop)
@@ -171,11 +171,10 @@ pub fn tweaks() -> Vec<Tweak> {
             ..t("priv.etw", "Отключить лишние сеансы трассировки")
         },
         Tweak {
-            summary: "Проверки дисков и диагностика не запускаются в разминке",
-            details: "Автоматическое обслуживание запускается, когда Windows считает компьютер простаивающим, — в том \
-                      числе в разминке, если не трогать мышь. Твик выключает обслуживание и пробуждение ради него, 13 \
-                      задач диагностики и ежемесячное средство удаления вредоносных программ. TRIM для SSD продолжает \
-                      работать. Раз в месяц запускайте «Выполнить отложенные задачи сейчас».",
+            summary: "Отключает обслуживание по расписанию и задачи диагностики",
+            details: "Отключает автоматическое обслуживание, пробуждение для его запуска, 13 задач диагностики и \
+                      ежемесячную проверку MRT. TRIM для SSD сохраняется. Ручной запуск доступен в «Питание и \
+                      устройства» → «Выполнить отложенные задачи сейчас».",
             entries: vec![
                 reg(MAINT, "MaintenanceDisabled", 1),
                 reg(MAINT, "WakeUp", 0),
@@ -241,7 +240,7 @@ pub fn tweaks() -> Vec<Tweak> {
         },
         Tweak {
             restart_explorer: true,
-            summary: "Без рекламы, «советов» и тихой установки игр-приманок",
+            summary: "Отключает рекламу, подсказки и установку предлагаемых приложений",
             details: "Рекламный ID, «советы и предложения», рекомендации в меню «Пуск», динамический поиск, Spotlight \
                       на экране блокировки, тихая установка рекламных приложений и экран «Давайте завершим настройку» \
                       после обновлений. Меньше фоновой загрузки контента и неожиданных установок.",
@@ -298,11 +297,9 @@ pub fn tweaks() -> Vec<Tweak> {
         },
         Tweak {
             impact: Impact::Medium,
-            summary: "Приложения Store и браузеры не работают в фоне",
-            details: "Приложения из Microsoft Store больше не работают в фоне; Edge и Chrome закрываются вместе с \
-                      последним окном и не запускаются заранее при входе (Startup Boost). Аппаратное ускорение браузера \
-                      не трогается. Минус: Store-приложения (Телефон, Почта) не присылают уведомления, пока закрыты; в \
-                      Chrome появится строка «Управляется организацией».",
+            summary: "Фоновые процессы приложений Microsoft Store, Edge и Chrome",
+            details: "Отключает фоновую работу приложений Store. У закрытых приложений могут пропасть уведомления. Edge \
+                      и Chrome завершают работу с последним окном. В Edge также отключается Startup Boost.",
             entries: vec![
                 reg(r"HKLM\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy", "LetAppsRunInBackground", 2),
                 reg(r"HKCU\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", "GlobalUserDisabled", 1),
@@ -315,10 +312,9 @@ pub fn tweaks() -> Vec<Tweak> {
         },
         Tweak {
             restart_explorer: true,
-            summary: "Ничего не всплывает поверх игры",
-            details: "Выключает всплывающие уведомления, их звуки, значки и уведомления на экране блокировки, \
-                      уведомления каждого приложения и системные (Безопасность и обслуживание, Защитник, резервное \
-                      копирование, учётная запись). Журнал буфера обмена (Win+V) продолжает работать.",
+            summary: "Уведомления приложений и системы во время игры и на рабочем столе",
+            details: "Отключает всплывающие уведомления приложений и Windows, звуки, значки и уведомления на экране \
+                      блокировки. Журнал буфера обмена (Win+V) сохраняется.",
             entries: vec![
                 reg(r"HKCU\Software\Microsoft\Windows\CurrentVersion\PushNotifications", "ToastEnabled", 0).or(1),
                 reg(NS, "NOC_GLOBAL_SETTING_TOASTS_ENABLED", 0).or(1),

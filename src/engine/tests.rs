@@ -78,6 +78,22 @@ fn apply_and_restore_return_the_registry_exactly() {
 }
 
 #[test]
+fn recreated_tree_cannot_replace_the_original_backup() {
+    let mut sb = Sandbox::new();
+    let e = &mut sb.e;
+    let key = r"HKLM\SOFTWARE\Example\Tree";
+    for value in [1, 2] {
+        e.set_reg(key, "Item", value).unwrap();
+        e.begin("test.tree", "Тест");
+        e.delete_key(key).unwrap();
+        e.finish(None, true, true).unwrap();
+    }
+    assert_eq!(e.record("test.tree").unwrap().deleted_keys.len(), 1);
+    e.restore("test.tree", |_, _| Ok(())).unwrap();
+    assert_eq!(e.reg_u32(key, "Item"), Some(1));
+}
+
+#[test]
 fn failed_restore_keeps_the_record() {
     let mut s = Sandbox::new();
     let e = &mut s.e;
@@ -145,6 +161,7 @@ fn read_only_mode_never_writes() {
     assert!(e.set_reg(r"HKCU:\Software\KazumaOptimizer.Test\ro", "X", 1).is_err());
     assert!(e.delete_key(r"HKCU:\Software\KazumaOptimizer.Test").is_err());
     assert!(e.exec("sc", &["config", "X", "start=", "auto"]).is_err());
+    assert!(e.run_llc(LlcAction::RestoreUpdates).is_err());
     assert!(e.action("что угодно", || Ok(())).is_err());
     assert!(e.set_flag("F", Some(json!(1))).is_err());
     assert!(e.set_hosts_block("x", &["y"]).is_err());
@@ -201,7 +218,7 @@ fn reads_this_computer() {
     if let Ok(text) = std::fs::read_to_string(dir.join("state.json")) {
         let raw: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
         let expected = raw["Records"].as_object().map_or(0, |r| r.len());
-        assert_eq!(e.records().count(), expected, "прочитаны не все записи 2.x");
+        assert_eq!(e.records().count(), expected, "прочитаны не все записи state.json");
         let mut values = 0;
         for r in e.records() {
             for b in r.registry.iter().filter(|b| b.existed) {
@@ -210,7 +227,7 @@ fn reads_this_computer() {
                 values += 1;
             }
         }
-        println!("записей 2.x: {expected}, исходных значений: {values}");
+        println!("записей в state.json: {expected}, исходных значений: {values}");
     } else {
         println!("state.json нет");
     }

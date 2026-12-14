@@ -99,7 +99,7 @@ pub fn verdict(cores: &[Core]) -> (Option<usize>, String, bool) {
         () if total < 0.5 => (None, "Драйверы почти не нагружают процессор — прерываний и DPC мало.".into(), true),
         () if share > 60.0 && cores.len() > 2 => (
             Some(top.cpu),
-            format!("{share:.0} % всей работы драйверов — на ядре {}. Разнесите устройства по ядрам на странице «Прерывания устройств и MSI».", top.cpu),
+            format!("На ядре {} сосредоточено {share:.0} % суммарного времени DPC и ISR.", top.cpu),
             false,
         ),
         () => (Some(top.cpu), format!("Работа драйверов распределена: больше всего на ядре {} ({share:.0} %).", top.cpu), true),
@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn reads_this_computer() {
-        // Чтение счётчиков безопасно и не требует прав администратора
+        // Счётчики доступны для чтения без прав администратора
         assert!(!query::<CpuTimes>(SystemProcessorPerformanceInformation).is_empty());
         assert!(timer_resolution().is_some_and(|(c, f, _)| c >= f));
     }

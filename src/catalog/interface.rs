@@ -223,10 +223,9 @@ pub fn tweaks() -> Vec<Tweak> {
         },
         Tweak {
             reboot: true,
-            summary: "Только если есть мерцание или чёрные вспышки",
-            details: "Multiplane Overlay выключают, только если есть мерцание, чёрные вспышки или артефакты (особенно с \
-                      двумя мониторами разной частоты) — это официальный обход от NVIDIA. Если проблем нет, не \
-                      включайте: MPO выводит кадры окна без лишней композиции.",
+            summary: "Отключение аппаратного наложения плоскостей в Windows",
+            details: "Multiplane Overlay (MPO) участвует в выводе окон. Отключение меняет способ их отрисовки и может \
+                      устранить мерцание при работе с несколькими мониторами.",
             entries: vec![reg(r"HKLM\SOFTWARE\Microsoft\Windows\Dwm", "OverlayTestMode", 5), reg(r"HKLM\SOFTWARE\Microsoft\Windows\Dwm", "OverlayMinFPS", 0)],
             ..t("ui.mpo", "Отключить MPO (при мерцании)")
         },

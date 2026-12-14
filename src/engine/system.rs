@@ -92,6 +92,19 @@ impl Engine {
         Some(ServiceConfig { start, delayed: self.reg_u32(&key, "DelayedAutostart") == Some(1) })
     }
 
+    /// Работает ли служба или драйвер сейчас. `None` — не известно (нет такой службы или нет доступа).
+    /// В режиме Test ответ берётся из `fakes` («svc:имя» = running / stopped).
+    pub fn service_running(&self, name: &str) -> Option<bool> {
+        if self.mode == Mode::Test {
+            return match self.fakes.get(&format!("svc:{name}")).map(String::as_str) {
+                Some("running") => Some(true),
+                Some("stopped") => Some(false),
+                _ => None,
+            };
+        }
+        crate::sys::service_running(name)
+    }
+
     fn change_service(&mut self, name: &str, start: u32, delayed: bool) -> Res {
         let arg = match (start, delayed) {
             (0, _) => "boot",
@@ -143,7 +156,8 @@ impl Engine {
     }
 
     pub(super) fn restore_service(&mut self, s: &ServiceBackup) -> Res {
-        if self.service(&s.name).is_none() {
+        let Some(current) = self.service(&s.name) else { return Ok(()) };
+        if current.start == s.start && (s.start != 2 || current.delayed == s.delayed) {
             return Ok(());
         }
         self.change_service(&s.name, s.start, s.delayed)

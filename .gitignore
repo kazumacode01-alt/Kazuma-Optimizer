@@ -13,6 +13,6 @@ Thumbs.db
 # Сборка Rust
 target/
 
-# Журналы Device Tweaker версии 2.x (содержат ID оборудования) — могли остаться в старых копиях
+# Журналы и копии Device Tweaker содержат ID оборудования
 Scripts/logs/
 Scripts/device_settings_backup.json

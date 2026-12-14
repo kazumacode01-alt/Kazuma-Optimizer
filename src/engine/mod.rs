@@ -12,7 +12,8 @@ pub mod system;
 pub mod value;
 
 pub(crate) use process::system_root;
-pub use process::{Output, READ_ONLY_COMMANDS, relaunch_as_admin};
+pub(crate) use process::LlcAction;
+pub use process::{Output, READ_ONLY_COMMANDS, relaunch, relaunch_as_admin};
 pub use registry::RegPath;
 pub use value::RegData;
 
@@ -97,7 +98,7 @@ impl Engine {
         })
     }
 
-    /// %ProgramData%\KazumaOptimizer — общая для всех версий и папок установки.
+    /// %ProgramData%\KazumaOptimizer не зависит от расположения EXE.
     pub fn default_data_dir() -> PathBuf {
         PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join("KazumaOptimizer")
     }
@@ -133,7 +134,7 @@ impl Engine {
 
     pub(crate) fn assert_writable(&self, what: &str) -> Res {
         match self.mode {
-            Mode::ReadOnly => Err(format!("Режим «только чтение»: изменение запрещено ({what})")),
+            Mode::ReadOnly => Err(format!("Режим просмотра. Изменение не выполнено ({what})")),
             _ => Ok(()),
         }
     }
@@ -247,7 +248,10 @@ impl Engine {
             }
         }
         for t in &rec.tasks {
-            if let Err(e) = self.change_task(&t.path, t.enabled) {
+            // Защищённая задача могла не измениться. Не требуем права записи, если она уже в порядке.
+            if self.task_enabled(&t.path) != Some(t.enabled)
+                && let Err(e) = self.change_task(&t.path, t.enabled)
+            {
                 errors.push(format!("задача {}: {e}", t.path));
             }
         }

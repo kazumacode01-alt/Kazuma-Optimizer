@@ -5,6 +5,7 @@
 # кириллицу, а в here-string этих скриптов есть данные, чувствительные к переводам строк.
 # bootstrap.ps1 — без BOM: он запускается через irm | iex.
 *.ps1 -text
+bootstrap.ps1 whitespace=cr-at-eol
 
 *.exe binary
 *.png binary

@@ -209,10 +209,12 @@ impl Engine {
         if !self.key_exists(path) {
             return Ok(());
         }
-        if self.ctx.is_some() {
+        // Если Windows создала раздел заново после применения, для отката нужна первая копия.
+        let shown = p.to_string();
+        if self.ctx.as_ref().is_some_and(|c| !c.deleted_keys.iter().any(|d| d.path.eq_ignore_ascii_case(&shown))) {
             let tree = self.export_tree(path)?;
             if let Some(c) = &mut self.ctx {
-                c.deleted_keys.push(DeletedKey { path: p.to_string(), tree });
+                c.deleted_keys.push(DeletedKey { path: shown, tree });
             }
         }
         let (root, sub) = self.physical(&p);

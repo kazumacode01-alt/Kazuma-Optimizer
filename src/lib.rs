@@ -4,6 +4,7 @@
 
 pub mod catalog;
 pub mod engine;
+pub mod health;
 pub mod icon;
 pub mod smbios;
 pub mod sys;

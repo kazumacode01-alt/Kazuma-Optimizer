@@ -1,4 +1,4 @@
-# Установщик Kazuma Optimizer 3.
+# Установщик Kazuma Optimizer.
 # Запуск (PowerShell):
 #   irm https://raw.githubusercontent.com/kazumacode01-alt/Kazuma-Optimizer/main/bootstrap.ps1 | iex
 # Скачивает готовый KazumaOptimizer.exe из последнего выпуска на GitHub в папку на Рабочем столе.
@@ -13,10 +13,9 @@ $folder = Join-Path $desktop 'Kazuma_Optimizer'
 $exe = Join-Path $folder 'KazumaOptimizer.exe'
 $tmp = Join-Path $env:TEMP 'KazumaOptimizer.download.exe'
 
-# Новая версия заменяет старую: скачанные программы (MyProgramsEXE) и резервные копии
-# (C:\ProgramData\KazumaOptimizer) остаются на месте
+# При установке заменяется только EXE. Скачанные программы и резервные копии остаются на месте.
 if (Get-Process KazumaOptimizer -ErrorAction SilentlyContinue) {
-    Write-Host 'Закройте Kazuma Optimizer и запустите установку ещё раз.' -ForegroundColor Red
+    Write-Host 'Kazuma Optimizer запущен. Установка доступна после закрытия программы.' -ForegroundColor Red
     return
 }
 
@@ -29,13 +28,13 @@ try {
     return
 }
 
-# Защита от страницы с ошибкой вместо программы
+# Проверка сигнатуры EXE
 $head = [byte[]]::new(2)
 $stream = [System.IO.File]::OpenRead($tmp)
 [void]$stream.Read($head, 0, 2)
 $stream.Close()
 if ($head[0] -ne 0x4D -or $head[1] -ne 0x5A) {
-    Write-Host 'Скачанный файл — не программа. Попробуйте позже.' -ForegroundColor Red
+    Write-Host 'Загруженный файл не соответствует формату EXE.' -ForegroundColor Red
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     return
 }
@@ -45,5 +44,5 @@ Move-Item -LiteralPath $tmp -Destination $exe -Force
 Unblock-File -LiteralPath $exe -ErrorAction SilentlyContinue
 
 Write-Host "Готово: $exe" -ForegroundColor Green
-Write-Host 'Запускаю. Права администратора программа попросит сама.' -ForegroundColor Green
+Write-Host 'Запуск Kazuma Optimizer...' -ForegroundColor Green
 Start-Process -FilePath $exe

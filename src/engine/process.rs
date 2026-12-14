@@ -11,6 +11,28 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Каталог выбирает только действие. Имя файла, содержимое и аргументы задаёт ядро.
+#[derive(Clone, Copy)]
+pub(crate) enum LlcAction {
+    RestoreUpdates,
+    RestoreDrivers,
+    EnableDefender,
+    DisableDefender,
+}
+
+impl LlcAction {
+    fn script(self) -> (&'static str, &'static [u8], &'static [&'static str]) {
+        const RESTORE: &[&str] = &["-Action", "Enable"];
+        const DEFENDER: &[u8] = include_bytes!("../../assets/llc/Defender.ps1");
+        match self {
+            Self::RestoreUpdates => ("WindowsUpdate.ps1", include_bytes!("../../assets/llc/WindowsUpdate.ps1"), RESTORE),
+            Self::RestoreDrivers => ("DriverUpdates.ps1", include_bytes!("../../assets/llc/DriverUpdates.ps1"), RESTORE),
+            Self::EnableDefender => ("Defender.ps1", DEFENDER, &["ENABLE"]),
+            Self::DisableDefender => ("Defender.ps1", DEFENDER, &["DISABLE"]),
+        }
+    }
+}
+
 /// Команды чтения, разрешённые в режиме «только чтение».
 pub const READ_ONLY_COMMANDS: &[&str] = &[
     "bcdedit /enum",
@@ -49,8 +71,7 @@ pub(crate) fn system_root() -> PathBuf {
     std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()).into()
 }
 
-/// Системные программы запускаются по полному пути: с правами администратора нельзя
-/// брать первую попавшуюся `sc.exe` из PATH или текущей папки.
+/// Системные команды используют абсолютные пути к программам Windows.
 fn resolve(program: &str) -> PathBuf {
     if Path::new(program).is_absolute() {
         return program.into();
@@ -144,6 +165,12 @@ pub fn relaunch_as_admin(args: &str) -> bool {
     shell_open("runas", &exe.display().to_string(), Some(args)).is_ok()
 }
 
+/// Новый экземпляр программы с теми же правами (например, с программной отрисовкой окна).
+pub fn relaunch(args: &[&str]) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    Command::new(exe).args(args).spawn().is_ok()
+}
+
 /// Скачанный файл похож на программу или архив, а не на страницу с ошибкой.
 fn looks_like_program(path: &Path) -> bool {
     let Ok(b) = std::fs::read(path) else { return false };
@@ -205,7 +232,7 @@ impl Engine {
     /// Запрос PowerShell, который только читает. Разрешён в любом режиме; в режиме Test — пустой ответ.
     pub fn ps_read(&self, script: &str) -> Res<Output> {
         if !is_read_only_script(script) {
-            return Err("Запрос PowerShell меняет систему — в чтении это запрещено".into());
+            return Err("Запрос PowerShell не соответствует режиму чтения".into());
         }
         if self.mode == Mode::Test {
             return Ok(Output::default());
@@ -249,32 +276,42 @@ impl Engine {
         Ok(status.code().unwrap_or(-1))
     }
 
-    /// Встроенный скрипт автора LLC (Защитник, снятие блокировок версии 2.x) в отдельном окне консоли:
-    /// он печатает ход работы и иногда задаёт вопросы. Возвращает код завершения.
-    pub fn run_script(&mut self, name: &str, text: &str, args: &[&str]) -> Res<i32> {
+    /// Скрипты LLC выводят ход работы в отдельном окне. Результат изменения проверяет каталог.
+    pub(crate) fn run_llc(&mut self, action: LlcAction) -> Res {
+        use std::io::Write;
         const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        let line = format!("{name} {}", args.join(" "));
-        if self.mode == Mode::Test {
-            self.calls.push(format!("SCRIPT {}", line.trim_end()));
-            return Ok(0);
-        }
+        let (name, body, args) = action.script();
+        let line = format!("SCRIPT {name} {}", args.join(" "));
         self.assert_writable(&line)?;
-        let dir = std::env::temp_dir().join("KazumaOptimizer");
-        let path = dir.join(name);
-        // PowerShell 5.1 читает файл без метки порядка байт в кодировке ANSI и ломает кириллицу
-        let body = if text.starts_with('\u{feff}') { text.to_string() } else { format!("\u{feff}{text}") };
-        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, body)).map_err(|e| format!("Не удалось подготовить {name}: {e}"))?;
-        self.log(Level::Change, format!("SCRIPT {line}"));
-        let status = Command::new(resolve("powershell"))
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&path)
-            .args(args)
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .status();
-        let _ = std::fs::remove_file(&path);
-        let code = status.map_err(|e| format!("PowerShell не запустился: {e}"))?.code().unwrap_or(-1);
-        self.log(if code == 0 { Level::Ok } else { Level::Warn }, format!("SCRIPT {name} -> {code}"));
-        Ok(code)
+        let code = if self.mode == Mode::Test {
+            let code = self.fakes.get(&line).map_or(Ok(0), |s| s.parse().map_err(|_| format!("Некорректный код для {line}")))?;
+            self.calls.push(line);
+            code
+        } else {
+            // Не перезаписываем чужой файл и не делим путь с другим экземпляром программы.
+            let path = std::env::temp_dir().join(format!("KazumaOptimizer-{}-{name}", std::process::id()));
+            let mut file = std::fs::File::create_new(&path).map_err(|e| format!("Не удалось создать {name}: {e}"))?;
+            let written = file.write_all(body);
+            drop(file);
+            let result = written.map_err(|e| format!("Не удалось записать {name}: {e}")).and_then(|()| {
+                self.log(Level::Change, line);
+                Command::new(resolve("powershell"))
+                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                    .arg(&path)
+                    .args(args)
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .status()
+                    .map_err(|e| format!("PowerShell не запустился: {e}"))
+            });
+            if let Err(err) = std::fs::remove_file(&path) {
+                self.log(Level::Warn, format!("Не удалось удалить временный файл {}: {err}", path.display()));
+            }
+            result?.code().unwrap_or(-1)
+        };
+        if code != 0 {
+            return Err(format!("{name} завершился с кодом {code}."));
+        }
+        Ok(())
     }
 
     /// Запуск программы без ожидания (окно Autoruns остаётся открытым).
@@ -454,6 +491,14 @@ fn multi_part(url: &str, dest: &Path, total: u64, parts: u32, progress: &dyn Fn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llc_assets_are_utf8_with_bom_for_windows_powershell() {
+        for action in [LlcAction::RestoreUpdates, LlcAction::RestoreDrivers, LlcAction::EnableDefender] {
+            let (name, bytes, _) = action.script();
+            assert!(std::str::from_utf8(bytes).unwrap().starts_with('\u{feff}'), "{name}");
+        }
+    }
 
     #[test]
     fn read_only_list_is_strict() {

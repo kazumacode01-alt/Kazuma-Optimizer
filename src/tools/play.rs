@@ -75,10 +75,10 @@ pub fn stamp(total: i64) -> String {
 /// потери появляются посреди матча, а менять настройку тогда уже некогда.
 pub fn buffer(loss: f64, jitter: u32, history: &[HistoryRow], now: &str) -> (u32, String) {
     if loss >= 3.0 || jitter >= 40 {
-        return (2, "сеть сейчас теряет много пакетов".into());
+        return (2, "высокие потери пакетов или скачки задержки".into());
     }
     if loss >= 0.5 || jitter >= 16 {
-        return (1, "сеть сейчас теряет пакеты".into());
+        return (1, "обнаружены потери пакетов или скачки задержки".into());
     }
     let Some(now_m) = minutes(now) else { return (0, "сеть чистая".into()) };
     for h in history.iter().filter(|h| h.level != "good" && !h.level.is_empty()) {
@@ -88,10 +88,10 @@ pub fn buffer(loss: f64, jitter: u32, history: &[HistoryRow], now: &str) -> (u32
         }
         let d = ((now_m - t) % 1440).abs();
         if d.min(1440 - d) <= 90 {
-            return (1, format!("сейчас чисто, но в это время сеть недавно портилась ({}.{} {})", &h.time[8..10], &h.time[5..7], &h.time[11..16]));
+            return (1, format!("в это время ранее фиксировались потери или скачки задержки ({}.{} {})", &h.time[8..10], &h.time[5..7], &h.time[11..16]));
         }
     }
-    (0, "сеть чистая — сглаживание не нужно, задержка минимальная".into())
+    (0, "потери и скачки задержки ниже порога сглаживания".into())
 }
 
 /// Последний сервер сообщества из журнала Steam: «steam://rungameid/730//+connect%20IP:порт».
@@ -322,7 +322,7 @@ pub fn add_key(e: &mut Engine, s: &Sys) -> Res<bool> {
 /// Откат «tool.play»: исходное сглаживание и autoexec.cfg без нашей строки.
 pub fn restore(e: &mut Engine, s: &Sys, rec: &Record) -> Res {
     if e.mode() != Mode::Test && crate::process_running("cs2.exe") {
-        return Err("Сначала закройте CS2: при выходе она перезапишет файлы настроек.".into());
+        return Err("CS2 запущена. Изменение файлов доступно после выхода из игры.".into());
     }
     let old = rec.data.get("Old").and_then(Value::as_object).cloned().unwrap_or_default();
     for user in s.steam_users() {
@@ -721,12 +721,12 @@ pub fn run(e: &mut Engine, s: &Sys, opts: Options, stage: &dyn Fn(Stage)) -> Res
         let (ticks, why) = buffer(out.verdict.loss, out.verdict.jitter, &out.history[..out.history.len().saturating_sub(1)], &now);
         stage(Stage::Checked { verdict: out.verdict.clone(), buffer: ticks, why: why.clone() });
         if already {
-            rep.notes.push(format!("CS2 уже открыта — настройку в файле не меняю. Нужное сглаживание: {ticks} (в игре — клавиша F9)."));
+            rep.notes.push(format!("CS2 уже запущена. Файлы сохранены без изменений. Расчётная буферизация в тиках — {ticks}."));
         } else if e.mode() != Mode::ReadOnly {
             let n = set_buffer(e, s, ticks)?;
             rep.notes.push(format!("Сглаживание: {ticks} — {why}. Профилей: {n}."));
             rep.key = add_key(e, s)?;
-            rep.notes.push(if rep.key { "Начало лагать посреди матча — нажмите F9: сглаживание 0 → 1 → 2." } else { "Клавиша F9 занята. Включить сглаживание в игре: cl_net_buffer_ticks 1 в консоли." }.into());
+            rep.notes.push(if rep.key { "F9 переключает буферизацию в игре по кругу — 0 → 1 → 2." } else { "F9 уже назначена. В консоли игры буферизацией управляет cl_net_buffer_ticks." }.into());
         }
         rep.buffer = Some((ticks, why));
         targets.extend(out.connection.gateway.map(|g| (0, g)));

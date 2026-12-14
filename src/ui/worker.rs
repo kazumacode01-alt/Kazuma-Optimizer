@@ -2,15 +2,19 @@
 //! Проверка сети и замер прерываний идут в своих потоках: им ядро нужно только для чтения.
 
 use crate::catalog::{self, Entry, Status, Tweak};
+use crate::engine::state::Record;
 use crate::engine::system::StartType;
 use crate::engine::{Engine, Level, Mode};
-use crate::sys::{Probe, Sys};
+use crate::health;
+use crate::sys::{Probe, Sys, UpdatesProbe};
 use crate::tools::{apps, devices, diag, downloads, interrupts, netcheck, play, services};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 pub enum Job {
     Refresh,
+    /// Перечитать сведения PowerShell (Защитник, обновления, сеть) и статусы.
+    Probe,
     /// Несколько твиков подряд: вариант выбирается из рекомендованных, если не задан.
     Apply(Vec<(&'static str, Option<&'static str>)>),
     Revert(Vec<&'static str>),
@@ -31,19 +35,65 @@ pub enum Job {
     Open(String),
 }
 
+/// Параметр реестра твика: что в нём сейчас и что запишет выбранный вариант.
+#[derive(Clone, Debug)]
+pub struct Change {
+    pub key: String,
+    pub target: String,
+    pub current: String,
+    pub ok: bool,
+}
+
+/// Что сохранено до первого изменения.
+#[derive(Clone, Debug, Default)]
+pub struct Saved {
+    /// Когда применили («2026-12-11T22:10:05»).
+    pub at: String,
+    pub registry: usize,
+    pub services: usize,
+    pub tasks: usize,
+    pub boot: usize,
+    pub files: usize,
+}
+
+impl Saved {
+    fn of(r: &Record) -> Self {
+        Self {
+            at: r.applied_at.clone().unwrap_or_default(),
+            registry: r.registry.len() + r.deleted_keys.len(),
+            services: r.services.len(),
+            tasks: r.tasks.len(),
+            boot: r.bcd.len(),
+            files: r.files.len(),
+        }
+    }
+
+    /// «реестр: 4, службы: 2».
+    pub fn summary(&self) -> String {
+        let parts: Vec<String> = [("реестр", self.registry), ("службы", self.services), ("задачи", self.tasks), ("загрузчик", self.boot), ("файлы", self.files)]
+            .iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(name, n)| format!("{name}: {n}"))
+            .collect();
+        parts.join(", ")
+    }
+}
+
 /// Всё, что нужно показать про один твик.
 pub struct View {
     pub status: Status,
     pub note: Option<String>,
-    /// Исходные значения сохранены: когда применили.
-    pub saved: Option<String>,
+    /// Исходные значения сохранены.
+    pub saved: Option<Saved>,
     pub can_revert: bool,
-    pub changes: Vec<String>,
+    pub changes: Vec<Change>,
 }
 
 pub enum Event {
-    Views { views: HashMap<&'static str, View>, reboot: bool, explorer: bool, session: bool },
+    Views { views: HashMap<&'static str, View>, reboot: bool, explorer: bool, session: bool, health: Box<health::Report> },
     Progress(String),
+    /// Идёт фоновый запрос сведений PowerShell (окно при этом не занято).
+    Probing(bool),
     /// Задание выполнено полностью (после него может прийти только обновление состояния).
     Finished,
     Done { ok: usize, errors: Vec<(String, String)>, reverted: bool },
@@ -92,18 +142,39 @@ impl Worker {
                 }
             }
             let mut probed = false;
+            // Задачи и обновления читаются реже основного отчёта и дописываются в него
+            let mut updates: Option<UpdatesProbe> = None;
+            let merge = |sys: &mut Sys, u: &Option<UpdatesProbe>| {
+                if let (Some(p), Some(u)) = (sys.probe.as_mut(), u) {
+                    u.merge_into(p);
+                }
+            };
             while let Ok(job) = inbox.recv() {
-                let refresh = !matches!(job, Job::Diagnostics | Job::LoadServices | Job::LoadDevices | Job::LoadApps | Job::Open(_));
+                let reread = matches!(job, Job::Diagnostics | Job::Probe);
+                let refresh = !matches!(job, Job::Diagnostics | Job::Probe | Job::LoadServices | Job::LoadDevices | Job::LoadApps | Job::Open(_));
+                let security = touches_security(&job);
                 handle(job, &tweaks, &mut engine, &mut sys, &send);
-                if refresh {
+                if reread {
+                    if security {
+                        updates = UpdatesProbe::read(&engine);
+                    }
+                    merge(&mut sys, &updates);
+                }
+                if refresh || reread {
                     send(views(&tweaks, &engine, &sys));
                 }
                 send(Event::Finished);
                 // Медленные сведения — после первой быстрой отрисовки и после каждого изменения
                 if refresh && (!probed || engine.mode() != Mode::ReadOnly) {
-                    sys.probe = Probe::read(&engine).or(sys.probe.take());
+                    send(Event::Probing(true));
+                    sys.probe = Probe::read(&engine);
+                    if !probed || security {
+                        updates = UpdatesProbe::read(&engine);
+                    }
+                    merge(&mut sys, &updates);
                     probed = true;
                     send(views(&tweaks, &engine, &sys));
+                    send(Event::Probing(false));
                 }
             }
         });
@@ -138,19 +209,33 @@ impl Worker {
     pub fn measure(&self, seconds: u64, delay: u64) {
         self.background(move |send| {
             for left in (1..=delay).rev() {
-                send(Event::Measure(format!("Переключитесь в CS2 — замер начнётся через {left} с")));
+                send(Event::Measure(format!("Замер в CS2 начнётся через {left} с")));
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
-            send(Event::Measure(format!("Идёт замер {seconds} с — {}", if delay > 0 { "играйте" } else { "не трогайте мышь и клавиатуру" })));
+            send(Event::Measure(format!("Идёт замер {} · {seconds} с", if delay > 0 { "в игре" } else { "в простое" })));
             let cores = interrupts::measure(seconds);
             send(Event::MeasureDone(cores, interrupts::timer_resolution()));
         });
     }
 }
 
+/// Задание меняет или перечитывает пункты защиты и обновлений: нужны свежие задачи и обновления.
+fn touches_security(job: &Job) -> bool {
+    match job {
+        Job::Probe => true,
+        Job::Apply(list) | Job::Profile(list) => list.iter().any(|(id, _)| id.starts_with("sec.")),
+        Job::Revert(list) => list.iter().any(|id| id.starts_with("sec.")),
+        _ => false,
+    }
+}
+
 fn handle(job: Job, tweaks: &[Tweak], e: &mut Engine, s: &mut Sys, send: &dyn Fn(Event)) {
     match job {
         Job::Refresh => {}
+        Job::Probe => {
+            send(Event::Progress("Чтение состояния Windows".into()));
+            s.probe = Probe::read(e);
+        }
         Job::Apply(list) => send(run(tweaks, list.into_iter(), false, e, s, send)),
         Job::Revert(list) => send(run(tweaks, list.into_iter().map(|id| (id, None)), true, e, s, send)),
         Job::Profile(list) => {
@@ -177,9 +262,7 @@ fn handle(job: Job, tweaks: &[Tweak], e: &mut Engine, s: &mut Sys, send: &dyn Fn
         }
         Job::Diagnostics => {
             send(Event::Progress("Сбор сведений о системе".into()));
-            if s.probe.is_none() {
-                s.probe = Probe::read(e);
-            }
+            s.probe = Probe::read(e);
             send(Event::Diagnostics(diag::collect(e, s)));
         }
         Job::LoadServices => {
@@ -256,10 +339,12 @@ fn run(
     Event::Done { ok, errors, reverted }
 }
 
-fn change(x: &Entry) -> String {
-    match &x.value {
-        Some(v) => format!(r"{}\{} = {v}", x.path, x.name),
-        None => format!(r"{}\{} — удалить", x.path, x.name),
+fn change(e: &Engine, x: &Entry) -> Change {
+    Change {
+        key: format!(r"{}\{}", x.path, x.name),
+        target: x.value.as_ref().map_or_else(|| "нет значения".into(), ToString::to_string),
+        current: e.reg(&x.path, &x.name).map_or_else(|| "нет значения".into(), |v| v.to_string()),
+        ok: x.is_set(e),
     }
 }
 
@@ -269,16 +354,16 @@ fn view(t: &Tweak, e: &Engine, s: &Sys) -> View {
     let choice = status.choice.or(t.recommended_for(s));
     View {
         note: available.then(|| t.note.and_then(|f| f(e, s))).flatten(),
-        saved: e.record(t.id).map(|r| r.applied_at.clone().unwrap_or_default()),
+        saved: e.record(t.id).map(Saved::of),
         can_revert: available && t.can_revert(e),
-        changes: if available && t.is_tweak() { t.all_entries(e, s, choice).iter().map(change).collect() } else { vec![] },
+        changes: if available && t.is_tweak() { t.all_entries(e, s, choice).iter().map(|x| change(e, x)).collect() } else { vec![] },
         status,
     }
 }
 
 fn views(tweaks: &[Tweak], e: &Engine, s: &Sys) -> Event {
     let views = tweaks.iter().map(|t| (t.id, view(t, e, s))).collect();
-    Event::Views { views, reboot: e.reboot_needed, explorer: e.explorer_pending, session: play::session_pending(e) }
+    Event::Views { views, reboot: e.reboot_needed, explorer: e.explorer_pending, session: play::session_pending(e), health: Box::new(health::read(e, s)) }
 }
 
 #[cfg(test)]

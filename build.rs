@@ -13,7 +13,7 @@ const SIZES: [u32; 6] = [16, 24, 32, 48, 64, 128];
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Kazuma.Optimizer" version="3.0.0.0"/>
+  <assemblyIdentity type="win32" name="Kazuma.Optimizer" version="0.0.0.0"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security>
   </trustInfo>

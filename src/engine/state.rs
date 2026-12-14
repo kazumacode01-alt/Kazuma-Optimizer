@@ -1,5 +1,5 @@
 //! Резервные копии исходных значений: %ProgramData%\KazumaOptimizer\state.json.
-//! Имена полей — как в версии 2.x.
+//! Имена полей сохраняются для чтения существующих резервных копий.
 
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -167,7 +167,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_state_of_version_2() {
+    fn reads_single_objects_and_null_lists_in_state() {
         let s: State = serde_json::from_str(
             r#"{"Version":1,"Flags":null,"Records":{"game.hags":{"Id":"game.hags","Title":"HAGS","Choice":"on",
             "AppliedAt":"2026-12-01T10:00:00","CreatedKeys":null,"Services":{"Name":"DiagTrack","Start":2,"Delayed":false},
