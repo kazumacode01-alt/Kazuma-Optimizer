@@ -27,8 +27,10 @@ jobs:
         shell: pwsh
         run: Add-Content -Path $env:GITHUB_PATH -Value "${{ runner.temp }}\msys64\ucrt64\bin"
 
-      - name: Rust из rust-toolchain.toml
-        run: rustup show
+      # Канал с целью (stable-x86_64-pc-windows-gnu) rustup не ставит из rust-toolchain.toml сам:
+      # без установки cargo останавливается с «target tuple in channel name». Установленный канал выбирает файл.
+      - name: Rust GNU для rust-toolchain.toml
+        run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy,rustfmt
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings

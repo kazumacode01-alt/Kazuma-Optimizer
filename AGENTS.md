@@ -171,7 +171,7 @@ cargo build --release                      # target\release\KazumaOptimizer.exe
 .\target\release\KazumaOptimizer.exe --preview --software   # окно как в безопасном режиме
 ```
 
-Сборка идёт без Visual Studio (цепочка GNU из `rust-toolchain.toml`), но `windows-sys` подключает DLL через raw-dylib, и rustc вызывает `dlltool`, а тот — `as.exe`. Без `windres` exe соберётся без значка и манифеста (с предупреждением).
+Сборка идёт без Visual Studio (цепочка GNU из `rust-toolchain.toml`), но `windows-sys` подключает DLL через raw-dylib, и rustc вызывает `dlltool`, а тот — `as.exe`. Без `windres` exe соберётся без значка и манифеста (с предупреждением). Канал с целью (`stable-x86_64-pc-windows-gnu`) rustup из файла сам не ставит — cargo останавливается с «target tuple in channel name». На новом компьютере и в GitHub Actions канал ставится явно: `rustup toolchain install stable-x86_64-pc-windows-gnu --component clippy,rustfmt`.
 
 Тесты проверяют:
 - применение и откат каждого варианта каждого твика со сверкой всего реестра песочницы (сейчас 81 вариант, порог — 80) и откат без резервной копии;

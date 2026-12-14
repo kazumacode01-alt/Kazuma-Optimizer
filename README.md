@@ -119,7 +119,7 @@
 
 ## Сборка и проверка
 
-Сборка выполняется в Windows x64. Цепочку Rust GNU выбирает [rust-toolchain.toml](rust-toolchain.toml). Для сборки нужны rustup и GNU binutils в `PATH` (`as.exe`, `dlltool.exe`, `windres.exe`). В MSYS2 UCRT64 они входят в пакет `mingw-w64-ucrt-x86_64-binutils`.
+Сборка выполняется в Windows x64. Цепочку Rust GNU выбирает [rust-toolchain.toml](rust-toolchain.toml). Сам канал rustup из этого файла не ставит, поэтому на новом компьютере его устанавливают один раз: `rustup toolchain install stable-x86_64-pc-windows-gnu --component clippy,rustfmt`. Для сборки нужны rustup и GNU binutils в `PATH` (`as.exe`, `dlltool.exe`, `windres.exe`). В MSYS2 UCRT64 они входят в пакет `mingw-w64-ucrt-x86_64-binutils`.
 
 ```powershell
 cargo test --locked
