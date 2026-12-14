@@ -272,8 +272,13 @@ pub fn npi_path(e: &Engine) -> PathBuf {
     super::apps::programs_dir(e).join(r"NvidiaProfileInspector\nvidiaProfileInspector.exe")
 }
 
-fn drs_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join(r"NVIDIA Corporation\Drs")
+/// База профилей драйвера NVIDIA. В режиме Test — в папке песочницы: тесты не трогают настоящую базу.
+fn drs_dir(e: &Engine) -> PathBuf {
+    let root = match e.mode() {
+        crate::engine::Mode::Test => e.data_dir().to_path_buf(),
+        _ => PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())),
+    };
+    root.join(r"NVIDIA Corporation\Drs")
 }
 
 const NVIDIA_SERVICE: &str = "NVDisplay.ContainerLocalSystem";
@@ -310,7 +315,7 @@ fn import_nvidia_profile(e: &mut Engine) -> Res {
         return Err("NVIDIA Profile Inspector не скачан: «Приложения и службы» → «Скачивание программ».".into());
     }
     for f in ["nvdrsdb0.bin", "nvdrsdb1.bin"] {
-        let p = drs_dir().join(f);
+        let p = drs_dir(e).join(f);
         if let Err(why) = e.backup_file(&p, false) {
             e.log(Level::Warn, format!("Копия {f} не создана: {why}"));
         }
@@ -460,8 +465,32 @@ pub fn more() -> Vec<Tweak> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::engine::tests::Sandbox;
+
+    /// База профилей NVIDIA в песочнице: её копию сохраняет и возвращает пункт «Профиль драйвера NVIDIA».
+    pub fn with_nvidia_profiles(sandbox: &Sandbox) {
+        let dir = drs_dir(&sandbox.e);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["nvdrsdb0.bin", "nvdrsdb1.bin"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+    }
+
+    #[test]
+    fn nvidia_profile_is_saved_and_restored_in_the_sandbox() {
+        let mut sb = Sandbox::new();
+        with_nvidia_profiles(&sb);
+        let s = Sys::sample();
+        let t = more().into_iter().find(|t| t.id == "game.nvidia").unwrap();
+        apply(&t, None, &mut sb.e, &s).unwrap();
+        let db = drs_dir(&sb.e).join("nvdrsdb0.bin");
+        std::fs::write(&db, "профиль LLC").unwrap();
+        revert(&t, &mut sb.e, &s).unwrap();
+        assert_eq!(std::fs::read_to_string(&db).unwrap(), "nvdrsdb0.bin");
+        assert!(sb.e.calls.iter().all(|c| !c.contains(r"C:\ProgramData")), "{:?}", sb.e.calls);
+    }
 
     #[test]
     fn dx_string_keeps_other_settings() {

@@ -30,6 +30,7 @@ fn seeded() -> (Sandbox, Sys) {
         sb.e.set_reg(k, n, v).unwrap();
     }
     network::seed_nics(&mut sb.e);
+    game::tests::with_nvidia_profiles(&sb);
     let s = cs2::tests::with_steam(&sb);
     (sb, s)
 }
