@@ -202,6 +202,28 @@ impl Engine {
         self.save_state()
     }
 
+    /// Значение сменила внешняя программа (скрипт LLC вернул значение Windows), и копия в записи твика
+    /// больше не исходная. Копия удаляется: следующая запись твика сохранит текущее значение.
+    /// Запись без копий удаляется.
+    pub fn forget_value(&mut self, id: &str, path: &str, name: &str) -> Res {
+        self.assert_writable(id)?;
+        let key = format!("{}|{name}", RegPath::parse(path)?).to_lowercase();
+        let Some(rec) = self.state.records.get_mut(id) else { return Ok(()) };
+        rec.registry.retain(|b| b.id != key);
+        let empty = rec.registry.is_empty()
+            && rec.created_keys.is_empty()
+            && rec.deleted_keys.is_empty()
+            && rec.services.is_empty()
+            && rec.bcd.is_empty()
+            && rec.tasks.is_empty()
+            && rec.files.is_empty()
+            && rec.data.is_empty();
+        if empty {
+            self.state.records.remove(id);
+        }
+        self.save_state()
+    }
+
     fn save_state(&self) -> Res {
         if self.mode == Mode::ReadOnly {
             return Ok(());

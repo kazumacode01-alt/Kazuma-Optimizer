@@ -93,6 +93,49 @@ fn recreated_tree_cannot_replace_the_original_backup() {
     assert_eq!(e.reg_u32(key, "Item"), Some(1));
 }
 
+/// Значение уже исходное: откат не пишет, поэтому закрытый на запись раздел (блокировка LLC) ему не мешает.
+#[test]
+fn restore_does_not_rewrite_values_that_are_already_original() {
+    let mut s = Sandbox::new();
+    let e = &mut s.e;
+    let key = r"HKLM\SOFTWARE\Policies\Example";
+    e.set_reg(key, "Same", 2).unwrap();
+    e.begin("t", "Тест");
+    e.set_reg(key, "Same", 2).unwrap();
+    e.set_reg(key, "Changed", 1).unwrap();
+    e.finish(None, true, true).unwrap();
+    let writes = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let log = writes.clone();
+    e.set_sink(Some(Box::new(move |level, m: &str| {
+        if level == Level::Change {
+            log.lock().unwrap().push(m.to_string());
+        }
+    })));
+    e.restore("t", |_, _| Ok(())).unwrap();
+    assert_eq!(*writes.lock().unwrap(), [format!(r"REG- {key}\Changed")]);
+    assert!(e.record("t").is_none());
+}
+
+#[test]
+fn forgotten_value_is_saved_again_by_the_next_change() {
+    let mut s = Sandbox::new();
+    let e = &mut s.e;
+    let key = r"HKLM\SOFTWARE\Policies\Shared";
+    e.set_reg(key, "V", 2).unwrap();
+    e.begin("t", "Тест");
+    e.set_reg(key, "V", 2).unwrap();
+    e.finish(None, true, true).unwrap();
+    // Другая программа вернула значение Windows, копия «2» больше не исходная
+    e.delete_reg(key, "V").unwrap();
+    e.forget_value("t", key, "V").unwrap();
+    assert!(e.record("t").is_none(), "запись без копий удаляется");
+    e.begin("t", "Тест");
+    e.set_reg(key, "V", 2).unwrap();
+    e.finish(None, true, true).unwrap();
+    e.restore("t", |_, _| Ok(())).unwrap();
+    assert!(!e.value_exists(key, "V"));
+}
+
 #[test]
 fn failed_restore_keeps_the_record() {
     let mut s = Sandbox::new();
@@ -135,6 +178,38 @@ fn services_tasks_and_bcd_are_restored() {
     assert!(e.calls.contains(&"EXEC bcdedit /set {current} hypervisorlaunchtype Auto".into()));
 }
 
+/// Задачи оркестратора обновлений меняет только SYSTEM: schtasks администратора получает отказ.
+#[test]
+fn task_that_only_system_may_change_goes_through_a_temporary_system_task() {
+    let mut s = Sandbox::new();
+    let e = &mut s.e;
+    let task = r"\Microsoft\Windows\UpdateOrchestrator\Schedule Scan";
+    let runner = r"\KazumaOptimizer-SYSTEM";
+    e.fakes.insert(format!("exit:schtasks /change /tn {task} /disable"), "1".into());
+    e.begin("t", "Тест");
+    e.set_task(task, false).unwrap();
+    e.finish(None, true, true).unwrap();
+    assert_eq!(e.task_enabled(task), Some(false));
+    let create = format!("EXEC schtasks /create /tn {runner} /tr ");
+    assert!(e.calls.iter().any(|c| c.starts_with(&create) && c.contains(&format!("/change /tn \"{task}\" /disable")) && c.ends_with("/ru SYSTEM /f")));
+    assert!(e.calls.contains(&format!("EXEC schtasks /run /i /tn {runner}")));
+    assert_eq!(e.calls.last().unwrap(), &format!("EXEC schtasks /delete /tn {runner} /f"));
+
+    // Откат той же задачи тоже идёт через SYSTEM
+    e.calls.clear();
+    e.fakes.insert(format!("exit:schtasks /change /tn {task} /enable"), "1".into());
+    e.restore("t", |_, _| Ok(())).unwrap();
+    assert_eq!(e.task_enabled(task), Some(true));
+    assert!(e.calls.contains(&format!("EXEC schtasks /run /i /tn {runner}")));
+
+    // SYSTEM не запустился: ошибка, временная задача всё равно удаляется
+    e.calls.clear();
+    e.fakes.insert(format!("exit:schtasks /run /i /tn {runner}"), "1".into());
+    assert!(e.set_task(task, false).is_err());
+    assert_eq!(e.task_enabled(task), Some(true));
+    assert_eq!(e.calls.last().unwrap(), &format!("EXEC schtasks /delete /tn {runner} /f"));
+}
+
 #[test]
 fn hosts_block_keeps_foreign_lines() {
     let mut s = Sandbox::new();
@@ -152,6 +227,23 @@ fn hosts_block_keeps_foreign_lines() {
     std::fs::write(e.hosts_path(), "# >>> KazumaOptimizer: telemetry\r\n0.0.0.0 a.example\r\n10.0.0.1 nas\r\n").unwrap();
     e.remove_hosts_block("telemetry", &["a.example"]).unwrap();
     assert_eq!(std::fs::read_to_string(e.hosts_path()).unwrap(), "10.0.0.1 nas\r\n");
+}
+
+/// Скрипт LLC оставляет hosts с атрибутом «только чтение»: блок всё равно пишется, атрибут возвращается.
+#[test]
+fn read_only_hosts_keeps_its_attribute() {
+    let mut s = Sandbox::new();
+    let e = &mut s.e;
+    let path = e.hosts_path();
+    std::fs::write(&path, "127.0.0.1 localhost\r\n").unwrap();
+    super::files::set_read_only(&path, true).unwrap();
+    e.set_hosts_block("drivers", &["a.example"]).unwrap();
+    assert!(e.has_hosts_block("drivers"));
+    assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+    e.remove_hosts_block("drivers", &["a.example"]).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "127.0.0.1 localhost\r\n");
+    assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+    super::files::set_read_only(&path, false).unwrap();
 }
 
 #[test]

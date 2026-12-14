@@ -162,6 +162,8 @@ impl Entry {
 }
 
 type ApplyFn = fn(&mut Engine, &Sys, Option<&str>) -> Res;
+/// `Ok(false)` — вариант уже действует: запись не создаётся, ничего не пишется.
+type PrepareFn = fn(&mut Engine, &Sys, Option<&str>) -> Res<bool>;
 type RevertFn = fn(&mut Engine, &Sys, &Record) -> Res;
 type DefaultFn = fn(&mut Engine, &Sys) -> Res;
 type StatusFn = fn(&Engine, &Sys) -> Status;
@@ -231,7 +233,7 @@ pub struct Tweak {
     /// Вариант, совпадающий с Windows по умолчанию.
     pub default_choice: Option<&'static str>,
     /// Проверка совместимости и возврат предыдущего режима до начала новой записи.
-    pub prepare: Option<ApplyFn>,
+    pub prepare: Option<PrepareFn>,
     pub apply: Option<ApplyFn>,
     /// Собственный откат в дополнение к сохранённым значениям.
     pub revert: Option<RevertFn>,
@@ -398,11 +400,16 @@ pub fn apply(t: &Tweak, choice: Option<&str>, e: &mut Engine, s: &Sys) -> Res {
     }
     let what = choice.and_then(|k| t.choice(k)).map(|c| format!(" — {}", c.label)).unwrap_or_default();
     e.log(Level::Info, format!("=== Применение: {}{what}", t.title));
-    if let Some(prepare) = t.prepare
-        && let Err(why) = prepare(e, s, choice)
-    {
-        e.log(Level::Error, format!("{}: {why}", t.title));
-        return Err(why);
+    match t.prepare.map_or(Ok(true), |f| f(e, s, choice)) {
+        Ok(true) => {}
+        Ok(false) => {
+            e.log(Level::Ok, format!("Уже действует: {}{what}", t.title));
+            return Ok(());
+        }
+        Err(why) => {
+            e.log(Level::Error, format!("{}: {why}", t.title));
+            return Err(why);
+        }
     }
     let entries = t.all_entries(e, s, choice);
     e.begin(t.id, t.title);
@@ -484,11 +491,28 @@ pub(crate) mod util {
     pub fn disable_services(e: &mut Engine, names: &[&str], stop: bool) -> Res {
         for n in names {
             e.set_service_start(n, crate::engine::system::StartType::Disabled)?;
-            if stop {
+            if stop && e.service(n).is_some() {
                 e.stop_service(n)?;
             }
         }
         Ok(())
+    }
+
+    /// Пока шли изменения, Windows могла вернуть тип запуска службы (самовосстановление Центра
+    /// обновления). Такие службы отключаются ещё раз; не удалось — пропуск.
+    pub fn disable_again(e: &mut Engine, names: &[&str]) -> usize {
+        let enabled = |e: &Engine, n: &str| e.service(n).is_some_and(|c| c.start != 4);
+        let returned: Vec<&str> = names.iter().copied().filter(|n| enabled(e, n)).collect();
+        let mut skipped = 0;
+        for n in returned {
+            e.log(Level::Warn, format!("Windows вернула тип запуска службы {n}. Служба отключается повторно."));
+            let result = e.set_service_start(n, crate::engine::system::StartType::Disabled).and_then(|()| e.stop_service(n));
+            if result.is_err() || enabled(e, n) {
+                skipped += 1;
+                e.log(Level::Warn, format!("Служба {n} не отключена: {}", result.err().unwrap_or_else(|| "тип запуска вернулся снова".into())));
+            }
+        }
+        skipped
     }
 
     /// Выключает задачи планировщика. Защищённые задачи (их меняет только SYSTEM) пропускаются с предупреждением.

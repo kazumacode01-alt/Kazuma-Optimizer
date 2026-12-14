@@ -110,6 +110,22 @@ fn revert_without_backup_returns_windows_defaults() {
     }
 }
 
+/// Самовосстановление Центра обновления вернуло тип запуска, пока шла блокировка.
+#[test]
+fn services_returned_by_windows_are_disabled_again() {
+    let mut sb = Sandbox::new();
+    let e = &mut sb.e;
+    let key = r"HKLM\SYSTEM\CurrentControlSet\Services\wuauserv";
+    e.set_reg(key, "Start", 3).unwrap();
+    e.begin("t", "Тест");
+    assert_eq!(util::disable_again(e, &["wuauserv", "NoSuchService"]), 0);
+    e.finish(None, true, true).unwrap();
+    assert_eq!(e.reg_u32(key, "Start"), Some(4));
+    assert_eq!(e.calls.iter().filter(|c| c.starts_with("EXEC net stop")).collect::<Vec<_>>(), ["EXEC net stop wuauserv /y"]);
+    e.restore("t", |_, _| Ok(())).unwrap();
+    assert_eq!(e.reg_u32(key, "Start"), Some(3));
+}
+
 #[test]
 fn unavailable_tweaks_refuse_to_apply() {
     let mut sb = Sandbox::new();

@@ -1,6 +1,7 @@
-//! Возврат настроек LLC, для которых нет резервной копии в state.json.
+//! Настройки LLC, для которых нет резервной копии в state.json: статус и возврат.
 
 use super::*;
+use crate::engine::RegPath;
 
 const FLAGS: &str = r"HKLM\SOFTWARE\WUBlocker";
 const MANUAL: &str = "ManualUpdateMode";
@@ -21,7 +22,11 @@ const SHARED: [(&str, &str, u32); 5] = [
     (r"HKLM\SOFTWARE\Policies\Microsoft\WindowsStore", "AutoDownload", 2),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Карточки, в копиях которых могут быть значения, снимаемые возвратом настроек LLC.
+const UPDATE_OVERLAPS: [&str; 2] = ["net.background", "sec.drivers"];
+const DRIVER_OVERLAPS: [&str; 2] = ["net.background", "priv.ads"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Legacy {
     Manual,
     Updates,
@@ -50,33 +55,83 @@ pub(super) fn drivers(e: &Engine) -> Option<Legacy> {
 }
 
 impl Legacy {
-    pub(super) fn status(self) -> Status {
-        Status::new(State::Partial, if self == Self::Manual { "ручной режим LLC" } else { "блокировка LLC" })
+    /// Режим LLC действует полностью: все его политики и службы на месте.
+    pub(super) fn complete(self, e: &Engine, s: &Sys) -> bool {
+        match self {
+            Self::Manual => e.reg_u32(AU, "NoAutoUpdate") == Some(1),
+            Self::Updates => updates_blocked(e),
+            Self::Drivers => drivers_blocked(e, s),
+        }
     }
 
-    pub(super) fn note(self) -> &'static str {
-        match self {
-            Self::Manual => "«Вернуть как было» уберёт политики ручного режима LLC, значения которых не менялись.",
-            _ => "Для снятия блокировки нажмите «Вернуть как было». Скрипт LLC откроется в отдельном окне.",
+    /// Полная блокировка LLC — режим, выбранный человеком, а не ошибка.
+    pub(super) fn status(self, e: &Engine, s: &Sys) -> Status {
+        match (self, self.complete(e, s)) {
+            (Self::Manual, true) => Status::new(State::Applied, "ручной режим LLC").with("manual"),
+            (Self::Manual, false) => Status::new(State::Partial, "ручной режим LLC неполный"),
+            (Self::Updates, true) => Status::new(State::Applied, "блокировка LLC").with("block"),
+            (Self::Drivers, true) => Status::new(State::Applied, "блокировка LLC"),
+            _ => Status::new(State::Partial, "блокировка LLC неполная"),
+        }
+    }
+
+    pub(super) fn note(self, e: &Engine, s: &Sys) -> &'static str {
+        match (self, self.complete(e, s)) {
+            (Self::Manual, _) => "Ручной режим задан скриптом LLC. Другой режим и «Вернуть как было» уберут его политики, значения которых не менялись.",
+            (Self::Updates, true) => "Обновления отключены скриптом LLC. Другой режим и «Вернуть как было» снимут блокировку скриптом LLC в отдельном окне.",
+            (Self::Drivers, true) => "Автоустановка отключена скриптом LLC. «Вернуть как было» снимет блокировку скриптом LLC в отдельном окне.",
+            _ => "Блокировка LLC неполная. Применение и «Вернуть как было» сначала снимут её скриптом LLC в отдельном окне.",
         }
     }
 }
 
-pub(super) fn check(mode: Option<Legacy>) -> Res {
-    mode.map_or(Ok(()), |m| Err(m.note().into()))
+fn same_value(path: &str, name: &str, other_path: &str, other_name: &str) -> bool {
+    let norm = |p: &str| RegPath::parse(p).map(|p| p.to_string().to_lowercase()).ok();
+    name.eq_ignore_ascii_case(other_name) && norm(path).is_some() && norm(path) == norm(other_path)
 }
 
-/// Восстановление другой карточки не должно возвращать уже снятую политику.
-fn check_conflicts(e: &Engine, ids: &[&str]) -> Res {
-    if let Some(record) = ids.iter().find_map(|id| e.record(id)) {
-        return Err(format!("Настройки LLC пересекаются с пунктом «{}». Сначала верните его исходные значения.", record.title));
+/// Возврат настроек LLC снимает и значения из копий других карточек. Эти карточки применяли при
+/// блокировке LLC, и копия запомнила значение LLC. Скрипт запускается первым: только он снимает запрет
+/// записи с разделов LLC. Затем копия каждого изменённого значения заменяется состоянием без LLC, а
+/// значение карточки пишется заново, если до возврата оно действовало.
+fn keep_overlaps(e: &mut Engine, s: &Sys, ids: &[&str], undo: impl FnOnce(&mut Engine) -> Res) -> Res {
+    let mut before = vec![];
+    for id in ids {
+        if let Some(r) = e.record(id) {
+            for b in &r.registry {
+                before.push((*id, r.title.clone(), r.choice.clone(), b.path.clone(), b.name.clone(), e.reg(&b.path, &b.name)));
+            }
+        }
     }
-    Ok(())
+    let result = undo(e);
+    let tweaks = all();
+    // Ошибка на одном значении не мешает перенести остальные: возвращается первая
+    let mut kept = Ok(());
+    for (id, title, choice, path, name, was) in before {
+        if e.reg(&path, &name) == was {
+            continue;
+        }
+        let target = tweaks
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.all_entries(e, s, choice.as_deref()).into_iter().find(|x| same_value(&x.path, &x.name, &path, &name)))
+            .filter(|x| x.value == was);
+        let step = e.forget_value(id, &path, &name).and_then(|()| {
+            let Some(x) = target else { return Ok(()) };
+            e.log(Level::Info, format!("{title}: значение {path}\\{name} возвращено, исходным сохранено состояние без LLC"));
+            e.begin(id, &title);
+            let written = x.write(e, &x.value);
+            e.finish(choice.as_deref(), written.is_ok(), true).and(written)
+        });
+        if kept.is_ok() {
+            kept = step;
+        }
+    }
+    result.and(kept)
 }
 
 /// Удаляем только совпавшие значения. Остальные политики и разделы оставляем.
 fn restore_manual(e: &mut Engine) -> Res {
-    check_conflicts(e, &["net.background", "sec.drivers"])?;
     let shared: &[_] = if drivers(e).is_some() { &[] } else { &SHARED };
     // Флаг удаляется последним, чтобы после ошибки можно было повторить возврат.
     let entries = OWN.iter().chain(shared).copied().chain([(FLAGS, MANUAL, 1)]);
@@ -96,20 +151,22 @@ fn restore_manual(e: &mut Engine) -> Res {
 }
 
 /// true — возврат закончен, общий сброс значений Windows поверх него не нужен.
-pub(super) fn restore(mode: Option<Legacy>, e: &mut Engine) -> Res<bool> {
+pub(super) fn restore(mode: Option<Legacy>, e: &mut Engine, s: &Sys) -> Res<bool> {
     let Some(mode) = mode else { return Ok(false) };
     match mode {
-        Legacy::Manual => restore_manual(e)?,
+        Legacy::Manual => keep_overlaps(e, s, &UPDATE_OVERLAPS, restore_manual)?,
         Legacy::Updates => {
-            check_conflicts(e, &["net.background", "sec.drivers"])?;
-            e.run_llc(LlcAction::RestoreUpdates)?;
+            keep_overlaps(e, s, &UPDATE_OVERLAPS, |e| e.run_llc(LlcAction::RestoreUpdates))?;
             if updates(e) == Some(Legacy::Updates) || update_access_restricted(e) {
                 return Err("После возврата сохраняется блокировка Центра обновления.".into());
             }
+            // Скрипт возвращает политики ручного режима LLC, если его флаг стоял до блокировки
+            if updates(e) == Some(Legacy::Manual) {
+                keep_overlaps(e, s, &UPDATE_OVERLAPS, restore_manual)?;
+            }
         }
         Legacy::Drivers => {
-            check_conflicts(e, &["net.background", "priv.ads"])?;
-            e.run_llc(LlcAction::RestoreDrivers)?;
+            keep_overlaps(e, s, &DRIVER_OVERLAPS, |e| e.run_llc(LlcAction::RestoreDrivers))?;
             if drivers(e).is_some() || DRIVER_SERVICES.iter().any(|name| e.service(name).is_some_and(|cfg| cfg.start == 4)) {
                 return Err("После возврата сохраняется блокировка автоустановки драйверов.".into());
             }
@@ -141,10 +198,10 @@ mod tests {
         e.set_reg(SEARCH, "SearchOrderConfig", 1).unwrap();
         e.set_reg(SEARCH, "DontSearchWindowsUpdate", "1").unwrap();
         let before = snapshot(e, r"HKLM\SOFTWARE");
-        assert_eq!(status(&t, e, &s).text, "ручной режим LLC");
-        for choice in ["manual", "auto", "block"] {
-            assert!(apply(&t, Some(choice), e, &s).is_err());
-        }
+        let st = status(&t, e, &s);
+        assert_eq!((st.state, st.text.as_str(), st.choice), (State::Applied, "ручной режим LLC", Some("manual")));
+        // Ручной режим уже действует: записывать нечего
+        apply(&t, Some("manual"), e, &s).unwrap();
         assert!(e.record(UPDATES).is_none());
         assert_eq!(snapshot(e, r"HKLM\SOFTWARE"), before);
         revert(&t, e, &s).unwrap();
@@ -180,21 +237,63 @@ mod tests {
     }
 
     #[test]
-    fn newer_backups_take_priority_over_legacy_cleanup() {
+    fn another_mode_replaces_llc_manual_mode_without_a_script() {
+        for next in ["block", "auto"] {
+            let mut sb = Sandbox::new();
+            let (e, s) = (&mut sb.e, Sys::sample());
+            let t = manual(e);
+            apply(&t, Some(next), e, &s).unwrap();
+            assert_eq!(status(&t, e, &s).choice, Some(next));
+            assert!(!e.value_exists(FLAGS, MANUAL));
+            // Копия сделана после снятия ручного режима LLC: откат возвращает Windows без его политик
+            revert(&t, e, &s).unwrap();
+            for (path, name, _) in OWN.into_iter().chain(SHARED) {
+                assert!(!e.value_exists(path, name), "{next}: {name}");
+            }
+            assert!(!e.calls.iter().any(|c| c.starts_with("SCRIPT")));
+        }
+    }
+
+    #[test]
+    fn overlapping_cards_stay_applied_and_get_windows_values_as_backup() {
         let mut sb = Sandbox::new();
         let (e, s) = (&mut sb.e, Sys::sample());
         let t = manual(e);
         let background = all().into_iter().find(|t| t.id == "net.background").unwrap();
+        // Карточку применили при ручном режиме LLC: копия запомнила значения LLC
         apply(&background, None, e, &s).unwrap();
-        let before = snapshot(e, r"HKLM\SOFTWARE");
-        assert!(revert(&t, e, &s).unwrap_err().contains(background.title));
-        assert_eq!(snapshot(e, r"HKLM\SOFTWARE"), before);
-        revert(&background, e, &s).unwrap();
+        assert!(e.record(background.id).unwrap().registry.iter().all(|b| b.existed));
         revert(&t, e, &s).unwrap();
+        // Выбор в другой карточке сохранён, а исходным для неё стало состояние без LLC
+        assert_eq!(status(&background, e, &s).state, State::Applied);
+        let saved = &e.record(background.id).unwrap().registry;
+        assert!(saved.len() == 2 && saved.iter().all(|b| !b.existed));
+        revert(&background, e, &s).unwrap();
         for (path, name, _) in OWN.into_iter().chain(SHARED) {
-            assert!(!e.value_exists(path, name));
+            assert!(!e.value_exists(path, name), "{name}");
         }
         assert!(e.calls.is_empty());
+    }
+
+    /// Скрипт LLC снимает и значения карточек, применённых при блокировке: здесь его работу делает замыкание.
+    #[test]
+    fn values_changed_by_the_script_keep_the_card_applied() {
+        let mut sb = Sandbox::new();
+        let (e, s) = (&mut sb.e, Sys::sample());
+        let ads = all().into_iter().find(|t| t.id == "priv.ads").unwrap();
+        const CLOUD: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent";
+        e.set_reg(CLOUD, "DisableWindowsConsumerFeatures", 1).unwrap();
+        e.set_reg(CLOUD, "Foreign", 5).unwrap();
+        apply(&ads, ads.recommended(), e, &s).unwrap();
+        keep_overlaps(e, &s, &DRIVER_OVERLAPS, |e| {
+            e.delete_reg(CLOUD, "DisableWindowsConsumerFeatures")?;
+            e.set_reg(CLOUD, "Foreign", 6)
+        })
+        .unwrap();
+        assert_eq!(status(&ads, e, &s).state, State::Applied);
+        revert(&ads, e, &s).unwrap();
+        assert!(!e.value_exists(CLOUD, "DisableWindowsConsumerFeatures"));
+        assert_eq!(e.reg_u32(CLOUD, "Foreign"), Some(6));
     }
 
     #[test]

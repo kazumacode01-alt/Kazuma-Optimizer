@@ -2,7 +2,7 @@
 
 mod legacy;
 
-use super::util::{disable_services, disable_tasks, remove_triggers};
+use super::util::{disable_again, disable_services, disable_tasks, remove_triggers};
 use super::*;
 use crate::engine::LlcAction;
 use crate::engine::Mode;
@@ -21,8 +21,9 @@ const AU: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
 const LEGACY_AU: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update";
 const UPDATES: &str = "sec.updates";
 
-/// Службы Центра обновления, включая службу восстановления WaaSMedicSvc.
-const UPDATE_SERVICES: [&str; 6] = ["wuauserv", "UsoSvc", "WaaSMedicSvc", "uhssvc", "BITS", "DoSvc"];
+/// Службы Центра обновления. Первыми идут службы восстановления и оркестратор: пока они работают,
+/// Windows возвращает тип запуска wuauserv через секунду после отключения.
+const UPDATE_SERVICES: [&str; 6] = ["WaaSMedicSvc", "UsoSvc", "uhssvc", "wuauserv", "BITS", "DoSvc"];
 const DRIVER_SERVICES: [&str; 2] = ["DsmSvc", "wuqisvc"];
 
 const UPDATE_TASKS: [&str; 15] = [
@@ -135,6 +136,19 @@ fn update_access_restricted(e: &Engine) -> bool {
         || e.service("wuauserv").is_some_and(|c| c.start == 4)
 }
 
+fn services_disabled(e: &Engine, services: &[&str]) -> bool {
+    services.iter().all(|name| e.service(name).is_none_or(|c| c.start == 4))
+}
+
+/// Политики и службы блокировки на месте, кто бы её ни включил (программа или скрипт LLC).
+fn updates_blocked(e: &Engine) -> bool {
+    block_entries().iter().all(|x| x.is_set(e)) && services_disabled(e, &UPDATE_SERVICES)
+}
+
+fn drivers_blocked(e: &Engine, s: &Sys) -> bool {
+    Status::of_entries(e, &driver_entries(e, s, None)).state == State::Applied && services_disabled(e, &DRIVER_SERVICES)
+}
+
 /// Число пропущенных изменений сохраняется между запусками.
 fn report_skipped(e: &mut Engine, count: usize) -> Res {
     if let Some(value) = e.data_mut("SkippedSettings") {
@@ -156,10 +170,23 @@ fn restrictions_incomplete(e: &Engine, id: &str, services: &[&str]) -> bool {
         })
 }
 
-fn prepare_updates(e: &mut Engine, _: &Sys, choice: Option<&str>) -> Res {
-    legacy::check(legacy::updates(e))?;
+fn prepare_updates(e: &mut Engine, s: &Sys, choice: Option<&str>) -> Res<bool> {
+    let mode = legacy::updates(e);
+    // Режим LLC уже даёт выбранный вариант: записывать нечего
+    let same = match mode {
+        Some(legacy::Legacy::Updates) => choice == Some("block"),
+        Some(legacy::Legacy::Manual) => choice == Some("manual"),
+        _ => false,
+    };
+    if same && mode.is_some_and(|m| m.complete(e, s)) {
+        return Ok(false);
+    }
+    // Иначе сначала снимаем настройки LLC: блокировку — её скриптом, ручной режим — здесь же
+    if legacy::restore(mode, e, s)? {
+        e.log(Level::Info, "Настройки LLC сняты, применяется выбранный режим");
+    }
     if choice == Some("block") {
-        return Ok(());
+        return Ok(true);
     }
     // В старых копиях даже ручной режим мог менять сервер и другие политики.
     // Сначала возвращаем весь исходный набор, включая триггеры, и лишь потом меняем NoAutoUpdate.
@@ -172,12 +199,12 @@ fn prepare_updates(e: &mut Engine, _: &Sys, choice: Option<&str>) -> Res {
     if update_access_restricted(e) {
         return Err("Другие политики или службы блокируют Центр обновления. Режим не изменён.".into());
     }
-    Ok(())
+    Ok(true)
 }
 
-fn updates_status(e: &Engine, _: &Sys) -> Status {
+fn updates_status(e: &Engine, s: &Sys) -> Status {
     if let Some(mode) = legacy::updates(e) {
-        return mode.status();
+        return mode.status(e, s);
     }
     let saved = e.record(UPDATES);
     let choice = saved.and_then(|r| r.choice.as_deref());
@@ -238,7 +265,7 @@ fn driver_entries(e: &Engine, _: &Sys, _: Option<&str>) -> Vec<Entry> {
 
 fn drivers_status(e: &Engine, s: &Sys) -> Status {
     if let Some(mode) = legacy::drivers(e) {
-        return mode.status();
+        return mode.status(e, s);
     }
     let st = Status::of_entries(e, &driver_entries(e, s, None));
     if st.state == State::Applied && (!e.has_hosts_block("drivers") || restrictions_incomplete(e, "sec.drivers", &DRIVER_SERVICES))
@@ -349,12 +376,12 @@ pub fn tweaks() -> Vec<Tweak> {
                     return Ok(());
                 }
                 disable_services(e, &UPDATE_SERVICES, true)?;
-                let skipped = remove_triggers(e, &UPDATE_SERVICES) + disable_tasks(e, &UPDATE_TASKS);
+                let skipped = remove_triggers(e, &UPDATE_SERVICES) + disable_tasks(e, &UPDATE_TASKS) + disable_again(e, &UPDATE_SERVICES);
                 report_skipped(e, skipped)
             }),
             status: Some(updates_status),
-            unlock: Some(|e, _| {
-                if legacy::restore(legacy::updates(e), e)? {
+            unlock: Some(|e, s| {
+                if legacy::restore(legacy::updates(e), e, s)? {
                     return Ok(true);
                 }
                 // Без копии сбрасываем весь набор только при его точном совпадении.
@@ -367,7 +394,7 @@ pub fn tweaks() -> Vec<Tweak> {
                 e.delete_reg(AU, "NoAutoUpdate")?;
                 Ok(true)
             }),
-            note: Some(|e, _| legacy::updates(e).map(|mode| mode.note().into())),
+            note: Some(|e, s| legacy::updates(e).map(|mode| mode.note(e, s).into())),
             ..t(UPDATES, "Обновления Windows")
         },
         Tweak {
@@ -378,12 +405,19 @@ pub fn tweaks() -> Vec<Tweak> {
                       триггеры, задачи и записи hosts. Режим Центра обновления задаётся отдельно.",
             dynamic: Some(driver_entries),
             status: Some(drivers_status),
-            unlock: Some(|e, _| legacy::restore(legacy::drivers(e), e)),
-            note: Some(|e, _| legacy::drivers(e).map(|mode| mode.note().into())),
-            prepare: Some(|e, _, _| legacy::check(legacy::drivers(e))),
+            unlock: Some(|e, s| legacy::restore(legacy::drivers(e), e, s)),
+            note: Some(|e, s| legacy::drivers(e).map(|mode| mode.note(e, s).into())),
+            // Полная блокировка LLC уже отключает автоустановку. Неполную сначала снимает её скрипт.
+            prepare: Some(|e, s, _| {
+                let mode = legacy::drivers(e);
+                if mode.is_some_and(|m| m.complete(e, s)) {
+                    return Ok(false);
+                }
+                legacy::restore(mode, e, s).map(|_| true)
+            }),
             apply: Some(|e, _, _| {
                 disable_services(e, &DRIVER_SERVICES, true)?;
-                let skipped = remove_triggers(e, &DRIVER_SERVICES) + disable_tasks(e, &DRIVER_TASKS);
+                let skipped = remove_triggers(e, &DRIVER_SERVICES) + disable_tasks(e, &DRIVER_TASKS) + disable_again(e, &DRIVER_SERVICES);
                 e.set_hosts_block("drivers", &DRIVER_HOSTS)?;
                 e.exec("ipconfig", &["/flushdns"])?;
                 report_skipped(e, skipped)
@@ -607,24 +641,50 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_settings_are_detected_before_the_first_write() {
+    fn incomplete_llc_lock_is_removed_by_its_script_before_the_first_write() {
         let mut sb = Sandbox::new();
         let (e, s) = (&mut sb.e, Sys::sample());
         e.set_reg(r"HKLM\SOFTWARE\WUBlocker", "DriverUpdatesLocked", 1).unwrap();
         e.set_reg(WU, "WUServer", "http://localhost").unwrap();
         let before = snapshot(e, r"HKLM\SOFTWARE");
-        for id in [UPDATES, "sec.drivers"] {
+        for (id, script) in [(UPDATES, "SCRIPT WindowsUpdate.ps1 -Action Enable"), ("sec.drivers", "SCRIPT DriverUpdates.ps1 -Action Enable")] {
             let t = tweak(id);
             assert_eq!(status(&t, e, &s).state, State::Partial);
-            assert!(apply(&t, t.recommended(), e, &s).is_err());
+            // В песочнице скрипт только записывается. Нулевой код не доказывает возврат: запись не начинается.
+            for result in [apply(&t, t.recommended(), e, &s), revert(&t, e, &s)] {
+                let error = result.unwrap_err();
+                assert!(error.contains("сохраняется блокировка"), "{error}");
+            }
             assert!(e.record(id).is_none());
             assert_eq!(snapshot(e, r"HKLM\SOFTWARE"), before);
-            // В песочнице скрипт только записывается. Нулевой код не доказывает возврат.
-            let error = revert(&t, e, &s).unwrap_err();
-            assert!(error.contains("сохраняется блокировка"), "{error}");
-            assert_eq!(snapshot(e, r"HKLM\SOFTWARE"), before);
+            assert_eq!(e.calls, [script, script]);
+            e.calls.clear();
         }
-        assert_eq!(e.calls, ["SCRIPT WindowsUpdate.ps1 -Action Enable", "SCRIPT DriverUpdates.ps1 -Action Enable"]);
+    }
+
+    #[test]
+    fn complete_llc_lock_counts_as_the_chosen_mode() {
+        let mut sb = Sandbox::new();
+        let (e, s) = (&mut sb.e, Sys::sample());
+        e.set_reg(r"HKLM\SOFTWARE\WUBlocker", "DriverUpdatesLocked", 1).unwrap();
+        for x in block_entries().into_iter().chain(driver_entries(e, &s, None)) {
+            x.write(e, &x.value).unwrap();
+        }
+        for name in UPDATE_SERVICES.iter().chain(&DRIVER_SERVICES) {
+            e.set_reg(&format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}"), "Start", 4).unwrap();
+        }
+        let machine = |e: &Engine| [snapshot(e, r"HKLM\SOFTWARE"), snapshot(e, r"HKLM\SYSTEM")];
+        let before = machine(e);
+        let (updates, drivers) = (tweak(UPDATES), tweak("sec.drivers"));
+        let st = status(&updates, e, &s);
+        assert_eq!((st.state, st.choice), (State::Applied, Some("block")));
+        assert_eq!(status(&drivers, e, &s).state, State::Applied);
+        // Отключать нечего: блокировка LLC сохраняется как есть, записи программы нет
+        apply(&updates, Some("block"), e, &s).unwrap();
+        apply(&drivers, None, e, &s).unwrap();
+        assert!(e.record(UPDATES).is_none() && e.record("sec.drivers").is_none());
+        assert_eq!(machine(e), before);
+        assert!(e.calls.is_empty());
     }
 
     #[test]

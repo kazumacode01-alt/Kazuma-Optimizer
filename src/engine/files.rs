@@ -13,6 +13,14 @@ fn block_end(name: &str) -> String {
     format!("# <<< KazumaOptimizer: {name}")
 }
 
+/// Атрибут файла «только чтение». В Windows `set_readonly(false)` снимает только этот атрибут, права не меняются.
+#[allow(clippy::permissions_set_readonly_false)]
+pub(super) fn set_read_only(path: &Path, on: bool) -> std::io::Result<()> {
+    let mut p = std::fs::metadata(path)?.permissions();
+    p.set_readonly(on);
+    std::fs::set_permissions(path, p)
+}
+
 /// Отдельная запись «0.0.0.0 домен» вне именованного блока.
 fn is_old_entry(line: &str, domains: &[&str]) -> bool {
     let mut p = line.split_whitespace();
@@ -194,7 +202,18 @@ impl Engine {
         if !text.is_empty() {
             text.push_str("\r\n");
         }
-        std::fs::write(self.hosts_path(), text).map_err(|e| format!("Не удалось записать hosts: {e}"))?;
+        let path = self.hosts_path();
+        // hosts часто помечают «только чтение» (так его оставляет и скрипт LLC). Атрибут снимается
+        // на время записи и возвращается.
+        let read_only = std::fs::metadata(&path).is_ok_and(|m| m.permissions().readonly());
+        if read_only {
+            set_read_only(&path, false).map_err(|e| format!("Не удалось снять атрибут «только чтение» с hosts: {e}"))?;
+        }
+        let written = std::fs::write(&path, text).map_err(|e| format!("Не удалось записать hosts: {e}"));
+        if read_only && let Err(e) = set_read_only(&path, true) {
+            self.log(Level::Warn, format!("Атрибут «только чтение» у hosts не возвращён: {e}"));
+        }
+        written?;
         self.log(Level::Change, what);
         Ok(())
     }

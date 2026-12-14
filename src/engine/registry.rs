@@ -274,6 +274,10 @@ impl Engine {
         }
         let data = b.kind.as_deref().and_then(|k| RegData::from_json(k, &b.value));
         let data = data.ok_or_else(|| format!(r"{}\{}: повреждённая резервная копия", b.path, b.name))?;
+        // Значение уже исходное. Раздел при этом может быть закрыт на запись (блокировка LLC).
+        if self.reg(&b.path, &b.name).as_ref() == Some(&data) {
+            return Ok(());
+        }
         self.set_reg(&b.path, &b.name, data)
     }
 

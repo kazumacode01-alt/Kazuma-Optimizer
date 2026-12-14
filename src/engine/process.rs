@@ -5,7 +5,9 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
+use windows_sys::Win32::Globalization::{
+    CP_OEMCP, GetLocaleInfoEx, LOCALE_IDEFAULTCODEPAGE, LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_RETURN_NUMBER, MultiByteToWideChar,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -82,6 +84,18 @@ fn resolve(program: &str) -> PathBuf {
     system_root().join("System32").join(program).with_extension("exe")
 }
 
+/// Кодировка OEM системы (866 для русской Windows). CP_OEMCP здесь не подходит: манифест программы
+/// включает UTF-8 (activeCodePage), и для процесса она равна 65001, а sc, net и schtasks пишут в OEM.
+fn system_oem_codepage() -> u32 {
+    static CP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CP.get_or_init(|| {
+        let mut cp = 0u32;
+        // SAFETY: с LOCALE_RETURN_NUMBER функция записывает одно число (две единицы UTF-16) в буфер cp.
+        let n = unsafe { GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTCODEPAGE | LOCALE_RETURN_NUMBER, (&raw mut cp).cast(), 2) };
+        if n == 0 || cp == 0 { CP_OEMCP } else { cp }
+    })
+}
+
 fn decode(bytes: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.into();
@@ -89,7 +103,7 @@ fn decode(bytes: &[u8]) -> String {
     let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
     let mut wide = vec![0u16; bytes.len()];
     // SAFETY: длины обоих буферов переданы честно; OEM-кодировки дают не больше одной единицы UTF-16 на байт.
-    let n = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), len) };
+    let n = unsafe { MultiByteToWideChar(system_oem_codepage(), 0, bytes.as_ptr(), len, wide.as_mut_ptr(), len) };
     String::from_utf16_lossy(&wide[..usize::try_from(n).unwrap_or(0)])
 }
 
@@ -178,9 +192,11 @@ fn looks_like_program(path: &Path) -> bool {
 }
 
 impl Engine {
+    /// Ответ команды в режиме Test: текст — `fakes[строка]`, код возврата — `fakes["exit:строка"]`.
     fn fake(&mut self, line: &str) -> Output {
         self.calls.push(format!("EXEC {line}"));
-        Output { code: 0, text: self.fakes.get(line).cloned().unwrap_or_default() }
+        let code = self.fakes.get(&format!("exit:{line}")).and_then(|c| c.parse().ok()).unwrap_or(0);
+        Output { code, text: self.fakes.get(line).cloned().unwrap_or_default() }
     }
 
     /// Команда, которая меняет систему.
@@ -530,5 +546,9 @@ mod tests {
         assert_eq!(decode("обычный UTF-8".as_bytes()), "обычный UTF-8");
         assert_eq!(decode(b"plain"), "plain");
         assert!(!decode(&[0x8F, 0xE0, 0xA8]).is_empty());
+        // «Отказано» от schtasks в русской Windows (OEM 866), а не кракозябры UTF-8
+        if system_oem_codepage() == 866 {
+            assert_eq!(decode(&[0x8E, 0xE2, 0xAA, 0xA0, 0xA7, 0xA0, 0xAD, 0xAE]), "Отказано");
+        }
     }
 }

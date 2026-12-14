@@ -61,6 +61,9 @@ pub struct ServiceConfig {
     pub delayed: bool,
 }
 
+/// Временная задача, через которую SYSTEM меняет защищённые задачи. Удаляется сразу после запуска.
+const SYSTEM_RUNNER: &str = r"\KazumaOptimizer-SYSTEM";
+
 fn service_key(name: &str) -> String {
     format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}")
 }
@@ -233,11 +236,50 @@ impl Engine {
 
     pub(super) fn change_task(&mut self, path: &str, enabled: bool) -> Res {
         let switch = if enabled { "/enable" } else { "/disable" };
-        self.exec_ok("schtasks", &["/change", "/tn", path, switch])?;
+        // Часть задач Центра обновления и установки устройств меняет только SYSTEM: администраторам
+        // их дескриптор даёт лишь чтение и запуск
+        if let Err(why) = self.exec_ok("schtasks", &["/change", "/tn", path, switch]) {
+            self.log(Level::Info, format!("{why}. Задача меняется от имени SYSTEM."));
+            self.change_task_as_system(path, enabled).map_err(|e| format!("{why}. От имени SYSTEM: {e}"))?;
+        }
+        self.mark_task(path, enabled);
+        Ok(())
+    }
+
+    fn mark_task(&mut self, path: &str, enabled: bool) {
         if self.mode == Mode::Test {
             self.fakes.insert(format!("task:{path}"), if enabled { "enabled" } else { "disabled" }.into());
         }
-        Ok(())
+    }
+
+    /// schtasks выполняет временная задача от имени SYSTEM, затем она удаляется. Итог проверяется по самой задаче.
+    fn change_task_as_system(&mut self, path: &str, enabled: bool) -> Res {
+        if path.contains('"') {
+            return Err("недопустимое имя задачи".into());
+        }
+        let schtasks = super::process::system_root().join(r"System32\schtasks.exe");
+        let command = format!("\"{}\" /change /tn \"{path}\" {}", schtasks.display(), if enabled { "/enable" } else { "/disable" });
+        self.exec_ok("schtasks", &["/create", "/tn", SYSTEM_RUNNER, "/tr", &command, "/sc", "once", "/st", "00:00", "/ru", "SYSTEM", "/f"])?;
+        // /i — без условий задачи: на ноутбуке от батареи она иначе не запустится
+        let ran = self.exec_ok("schtasks", &["/run", "/i", "/tn", SYSTEM_RUNNER]).map(drop);
+        let mut changed = false;
+        if ran.is_ok() {
+            if self.mode == Mode::Test {
+                self.mark_task(path, enabled);
+            }
+            let started = std::time::Instant::now();
+            while !changed && started.elapsed() < std::time::Duration::from_secs(10) {
+                changed = self.task_enabled(path) == Some(enabled);
+                if !changed {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        }
+        if let Err(why) = self.exec_ok("schtasks", &["/delete", "/tn", SYSTEM_RUNNER, "/f"]) {
+            self.log(Level::Warn, format!("Временная задача {SYSTEM_RUNNER} не удалена: {why}"));
+        }
+        ran?;
+        if changed { Ok(()) } else { Err("состояние задачи не изменилось".into()) }
     }
 
     pub fn set_task(&mut self, path: &str, enabled: bool) -> Res {
