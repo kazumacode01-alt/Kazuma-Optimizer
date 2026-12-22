@@ -1,0 +1,68 @@
+# Проверка каждого изменения. Тег v<версия> собирает KazumaOptimizer.exe и публикует выпуск.
+name: Сборка
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Clippy и тесты
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-gnu
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Тесты
+        run: cargo test --locked
+
+  build:
+    name: Сборка EXE
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-gnu
+      # Программа сравнивает свою версию с тегом последнего выпуска
+      - name: Версия совпадает с тегом
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Тег $env:GITHUB_REF_NAME, а в Cargo.toml версия $version" }
+      - name: Сборка
+        run: cargo build --locked --release
+      - name: Контрольная сумма
+        shell: pwsh
+        run: (Get-FileHash target/release/KazumaOptimizer.exe -Algorithm SHA256).Hash.ToLower() | Set-Content -NoNewline -Encoding ascii target/release/KazumaOptimizer.exe.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KazumaOptimizer
+          path: |
+            target/release/KazumaOptimizer.exe
+            target/release/KazumaOptimizer.exe.sha256
+
+  release:
+    name: Выпуск
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, build]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: KazumaOptimizer
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            KazumaOptimizer.exe
+            KazumaOptimizer.exe.sha256

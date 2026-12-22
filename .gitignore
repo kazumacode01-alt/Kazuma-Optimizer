@@ -1,0 +1,14 @@
+# Сборка Rust
+target/
+
+# Программы, скачанные самой программой
+MyProgramsEXE/
+
+# Личные файлы Steam
+*.vdf
+*.acf
+
+# Временное
+*.tmp
+*.bak
+Thumbs.db

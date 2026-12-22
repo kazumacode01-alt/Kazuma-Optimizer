@@ -1,0 +1,17 @@
+# Цепочка Rust GNU: dlltool, as и windres берутся из binutils, Visual Studio не нужна.
+name: Rust GNU
+description: Канал из rust-toolchain.toml и GNU binutils в PATH
+
+runs:
+  using: composite
+  steps:
+    - uses: msys2/setup-msys2@v2
+      with:
+        msystem: UCRT64
+        install: mingw-w64-ucrt-x86_64-binutils
+        path-type: inherit
+    - shell: pwsh
+      run: Add-Content -Path $env:GITHUB_PATH -Value "${{ runner.temp }}\msys64\ucrt64\bin"
+    # Канал с целью rustup из rust-toolchain.toml сам не ставит: «target tuple in channel name»
+    - shell: pwsh
+      run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy,rustfmt

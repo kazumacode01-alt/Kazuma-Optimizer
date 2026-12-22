@@ -1,0 +1,4 @@
+# Цепочка GNU собирает проект без Visual Studio: линковщик идёт вместе с Rust.
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"
+components = ["clippy", "rustfmt"]

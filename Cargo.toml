@@ -1,0 +1,65 @@
+[package]
+name = "kazuma-optimizer"
+version = "3.1.0"
+edition = "2024"
+publish = false
+description = "Kazuma Optimizer — настройка Windows под CS2"
+build = "build.rs"
+
+[lib]
+name = "kazuma"
+path = "src/lib.rs"
+
+[[bin]]
+name = "KazumaOptimizer"
+path = "src/main.rs"
+
+[dependencies]
+# glow — обычное окно с OpenGL; clipboard — системный буфер обмена (копирование отчётов, вставка в поиск)
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+# Окно без OpenGL (безопасный режим): ввод от egui-winit, кадр рисует процессор
+egui-winit = { version = "0.38", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Wdk_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_OpenGL",
+    "Win32_NetworkManagement_Dns",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Restore",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_TpmBaseServices",
+    "Win32_UI_Input",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
